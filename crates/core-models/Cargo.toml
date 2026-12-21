@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+publish = false
 description = "Core intermediate representation (IR) models for snap-grid"
 
 [dependencies]

@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+publish = false
 description = "Document and formula exporters (HTML, Markdown, XLSX, LaTeX, MathML, Typst)"
 
 [dependencies]
