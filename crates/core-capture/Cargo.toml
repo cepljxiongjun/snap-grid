@@ -1,0 +1,18 @@
+[package]
+name = "core-capture"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Cross-platform screen and region capture wrapper built on xcap"
+
+[dependencies]
+core-models.workspace = true
+image.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+xcap.workspace = true
+
+[lints]
+workspace = true

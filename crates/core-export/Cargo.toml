@@ -1,0 +1,18 @@
+[package]
+name = "core-export"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Document and formula exporters (HTML, Markdown, XLSX, LaTeX, MathML, Typst)"
+
+[dependencies]
+core-models.workspace = true
+latex2mathml.workspace = true
+mitex.workspace = true
+rust_xlsxwriter.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

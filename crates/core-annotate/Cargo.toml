@@ -1,0 +1,17 @@
+[package]
+name = "core-annotate"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Vector annotation command stack, undo/redo history, and tiny-skia rasterizer"
+
+[dependencies]
+core-models.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tiny-skia.workspace = true
+
+[lints]
+workspace = true

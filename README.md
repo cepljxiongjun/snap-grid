@@ -1,0 +1,119 @@
+# SnapGrid
+
+纯 Rust 跨平台截图、矢量标注与结构化 OCR（表格 / 公式）工作区。
+
+> **架构与许可证原则**
+> - **100% Pure Rust GUI**：基于 `egui` / `eframe`（`egui-wgpu` + `winit`），严禁引入 Tauri、WebView、Electron 或 GTK/WebKit 绑定。
+> - **进程内解耦并发**：UI 主线程与后台抓屏 / OCR / 导出工作线程通过 `crossbeam-channel` 通信，零 IPC 开销、不阻塞渲染循环。
+> - **严格许可证门禁**：所有直接依赖均遵循 `MIT` / `Apache-2.0` / `BSD-3-Clause`，并通过 `deny.toml`（`cargo-deny`）拒绝任何 GPL / AGPL / LGPL 传染性依赖及 WebView 技术栈。
+
+---
+
+## 技术栈总览
+
+| 维度 | 核心 Crate | 许可证 |
+| --- | --- | --- |
+| UI 与多视口 | `eframe`、`egui`、`egui-wgpu`（`wgpu` + `winit`） | MIT / Apache-2.0 |
+| 跨平台抓屏与图像 | `xcap`、`image`、`tiny-skia` | Apache-2.0 / MIT / BSD-3-Clause |
+| 文档与公式导出 | `rust_xlsxwriter`、`latex2mathml`、`mitex` | MIT / Apache-2.0 |
+| 线程并发通信 | `crossbeam-channel` | MIT / Apache-2.0 |
+| 许可证与依赖门禁 | `cargo-deny`（`deny.toml`） | MIT / Apache-2.0 |
+
+---
+
+## Workspace 目录与模块职责
+
+```text
+snap-grid/
+├── Cargo.toml                  # Workspace 根配置与统一依赖版本管理
+├── deny.toml                   # cargo-deny 许可证与黑名单门禁（拒绝 GPL/AGPL/LGPL 与 Tauri/WebView）
+├── README.md                   # 架构说明、模块职责与迭代 TODO
+└── crates/
+    ├── app-desktop/            # 桌面应用入口（binary: snap-grid）
+    ├── core-models/            # 跨模块共享的核心中间表示（IR）
+    ├── core-capture/           # xcap 跨平台屏幕与区域捕获封装
+    ├── core-annotate/          # 非破坏性矢量标注命令栈、撤销/重做与 tiny-skia 光栅化
+    ├── core-ocr/               # 统一文本 / 表格 / 公式 OCR Trait 接口与占位实现
+    └── core-export/            # HTML / Markdown / .xlsx / LaTeX / MathML / Typst 导出
+```
+
+### 各 Crate 职责详解
+
+1. **`crates/app-desktop`**（桌面宿主与交互壳层）
+   - 基于 `eframe::Renderer::Wgpu` 启动主窗口，维护纯 Rust 多视口生命周期。
+   - `worker.rs`：通过 `crossbeam-channel` 将抓屏、OCR、导出任务派发到独立后台线程，完成后通过 `egui::Context::request_repaint()` 唤醒 UI。
+   - `tray.rs`：系统托盘抽象接口（`TrayHost`）与占位实现（避免 Linux 下引入 LGPL GTK）。
+   - `hotkey.rs`：全局快捷键抽象接口（`HotkeyManager`）与占位实现。
+   - `viewport.rs`：基于 `egui` 多视口的透明无边框截屏遮罩视口（`show_capture_overlay_viewport`）与置顶贴图视口（`show_pin_viewport`）占位。
+
+2. **`crates/core-models`**（核心 IR 模型）
+   - 几何与屏幕元数据：`Point2D`、`RectI32`（支持多屏负坐标）、`RectU32`、`ColorRgba`、`MonitorDescriptor`。
+   - 图像 IR：`ImageRegion`（RGBA8 像素缓冲、虚拟桌面坐标、DPI 缩放比、安全裁剪与 `image::RgbaImage` 互转）。
+   - 结构化文档 IR：`TableDocument` / `TableCell`（支持合并单元格 `row_span` / `col_span`、对齐、表头标记）、`FormulaDocument`（LaTeX / MathML / Typst 与行内/块级模式）、`RecognizedDocument`。
+
+3. **`crates/core-capture`**（跨平台抓屏封装）
+   - 定义 `ScreenCapturer` Trait，并提供基于 `xcap` 的 `XcapCapturer` 默认实现。
+   - 支持枚举多显示器元数据、主屏捕获、指定显示器全屏捕获与区域捕获，直接输出 `core_models::ImageRegion`。
+
+4. **`crates/core-annotate`**（矢量标注引擎）
+   - `shape.rs`：定义矩形、椭圆、箭头、手绘路径、马赛克、文本等非破坏性矢量图元（`AnnotationKind`）。
+   - `command.rs`：基于命令模式的 `AnnotationCommand` 与 `AnnotationStack`，提供确定性的执行、撤销（`undo`）与重做（`redo`）。
+   - `raster.rs`：基于 `tiny-skia` 将矢量标注合成为 RGBA8 像素输出（用于保存图片与写入剪贴板）。
+
+5. **`crates/core-ocr`**（统一 OCR 接口）
+   - 定义线程安全的 `OcrEngine` Trait（`id` / `display_name` / `capabilities` / `recognize` / `recognize_table` / `recognize_formula`），支持文本、表格与公式识别模式。
+   - 提供零外部依赖的 `StubOcrEngine` 占位实现，用于离线验证抓屏 → OCR → 导出全链路。
+
+6. **`crates/core-export`**（多格式导出）
+   - `table.rs`：将 `TableDocument` 导出为 GFM Markdown 表格、支持 `rowspan`/`colspan` 的语义化 HTML `<table>`，以及通过 `rust_xlsxwriter` 生成支持合并单元格与表头加粗的 `.xlsx` 文件/字节流。
+   - `formula.rs`：将 `FormulaDocument` 导出为 LaTeX、通过 `latex2mathml` 转换为 MathML，以及通过 `mitex` 转换为 Typst 数学语法。
+
+---
+
+## 本地构建与校验
+
+### 系统依赖（Linux）
+
+`xcap`（X11 / PipeWire）与 `wgpu`（EGL / Wayland）在 Ubuntu / Debian 上需要以下开发包：
+
+```bash
+sudo apt-get install -y \
+  pkg-config libclang-dev \
+  libegl-dev libgbm-dev libpipewire-0.3-dev libdbus-1-dev \
+  libxcb-randr0-dev libxcb-shm0-dev libxcb-xfixes0-dev libxkbcommon-dev
+```
+
+### 编译、测试与许可证检查
+
+```bash
+# 全工作区类型检查
+cargo check --workspace --all-targets
+
+# 运行单元测试
+cargo test --workspace
+
+# 运行许可证与依赖门禁（需安装 cargo-deny: cargo install --locked cargo-deny）
+cargo deny check
+```
+
+---
+
+## 下一步 TODO
+
+### P0 — 截图核心闭环
+- [ ] **全屏冻结与选区交互（`app-desktop`）**：在透明无边框多视口中渲染 `xcap` 捕获的高分屏底图纹理，实现鼠标拖拽框选、8 方向手柄微调、像素放大镜与坐标/尺寸 HUD。
+- [ ] **多显示器与 HiDPI 适配（`core-capture` + `app-desktop`）**：正确映射混合 DPI 与负坐标多屏布局，支持跨屏选择或每屏独立 Overlay 视口。
+- [ ] **剪贴板集成（`app-desktop`）**：接入纯 Rust 剪贴板写入（RGBA/PNG 图像、纯文本、HTML、Markdown），支持截图后一键复制与贴图（Pin）持久化缩放/透明度调整。
+
+### P1 — 矢量标注完善
+- [ ] **实时矢量编辑（`core-annotate` + `app-desktop`）**：在 `egui` 覆盖层与 `AnnotationStack` 之间建立双向交互（选中、拖拽、缩放控制点、属性工具栏、快捷键 `Ctrl+Z` / `Ctrl+Shift+Z`）。
+- [ ] **完善 `tiny-skia` 光栅化（`core-annotate`）**：补齐马赛克区域像素均值化/高斯模糊滤波，以及基于纯 Rust 字体渲染（如 `swash` / `parley` / `ab_glyph`）的矢量文字标注合成。
+
+### P2 — 系统级桌面能力（零 LGPL）
+- [ ] **原生系统托盘（`app-desktop::tray`）**：Windows 接入 Win32 `Shell_NotifyIconW`，macOS 接入 `NSStatusBar`，Linux 接入纯 Rust D-Bus StatusNotifierItem（避免 GTK/LGPL）。
+- [ ] **原生全局热键（`app-desktop::hotkey`）**：Windows 接入 `RegisterHotKey`，macOS 接入 `CGEventTap` / Carbon 快捷键，Linux 接入 X11 `XGrabKey` 与 Wayland `org.freedesktop.portal.GlobalShortcuts`。
+
+### P3 — OCR 引擎与结构化导出增强
+- [ ] **真实 OCR 后端接入（`core-ocr`）**：基于 `OcrEngine` Trait 接入本地推理（如 `ort` / `candle` 运行 PaddleOCR、表格结构识别与公式识别模型）或可选的平台原生 OCR（macOS Vision / Windows.Media.Ocr）。
+- [ ] **表格/公式预览与二次校对 UI（`app-desktop` + `core-export`）**：在主窗口增加可编辑表格网格与公式实时预览，支持导出 Word 兼容 MathML、`.xlsx` 多工作表及自定义导出模板。
+- [ ] **CI 流水线**：配置 GitHub Actions 在 Linux / macOS / Windows 上自动执行 `cargo check`、`cargo test`、`cargo clippy` 与 `cargo deny check`。

@@ -1,0 +1,94 @@
+# cargo-deny configuration for snap-grid
+# Strictly enforces permissive licensing (MIT / Apache-2.0 / BSD-3-Clause),
+# rejects GPL / AGPL / LGPL / copyleft licenses, and blocks Tauri/WebView stacks.
+
+[graph]
+all-features = false
+no-default-features = false
+
+[advisories]
+version = 2
+ignore = []
+
+[licenses]
+version = 2
+# Global allowlist strictly restricted to MIT / Apache-2.0 / BSD-3-Clause.
+# All GPL / AGPL / LGPL / MPL / copyleft licenses are rejected by omission.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-3-Clause",
+]
+confidence-threshold = 0.8
+unused-allowed-license = "warn"
+
+# Audited permissive exceptions for unavoidable transitive crates pulled in by
+# eframe/egui-wgpu, winit, xcap, hashbrown, flate2, and url/idna.
+# None of these are copyleft (no GPL/AGPL/LGPL).
+exceptions = [
+    # Transitive BSD-2-Clause crates from xcap (Wayland capture helper)
+    { allow = ["BSD-2-Clause"], crate = "arrayref" },
+    { allow = ["BSD-2-Clause"], crate = "libwayshot-xcap" },
+    # Transitive ISC crate from wgpu / wayland-sys dynamic loader
+    { allow = ["ISC"], crate = "libloading" },
+    # Transitive Zlib crates from hashbrown / egui / flate2
+    { allow = ["Zlib"], crate = "foldhash" },
+    { allow = ["Zlib"], crate = "slotmap" },
+    { allow = ["Zlib"], crate = "zlib-rs" },
+    # Transitive BSL-1.0 crates on Windows target (arboard / egui-winit)
+    { allow = ["BSL-1.0"], crate = "clipboard-win" },
+    { allow = ["BSL-1.0"], crate = "error-code" },
+    # Transitive Apache-2.0 WITH LLVM-exception (bindgen / target triple helper)
+    { allow = ["Apache-2.0 WITH LLVM-exception"], crate = "target-lexicon" },
+    # Transitive Unicode-3.0 crates (Unicode tables used by url/idna & rustc-style lexers)
+    { allow = ["Unicode-3.0"], crate = "icu_collections" },
+    { allow = ["Unicode-3.0"], crate = "icu_locale_core" },
+    { allow = ["Unicode-3.0"], crate = "icu_normalizer" },
+    { allow = ["Unicode-3.0"], crate = "icu_normalizer_data" },
+    { allow = ["Unicode-3.0"], crate = "icu_properties" },
+    { allow = ["Unicode-3.0"], crate = "icu_properties_data" },
+    { allow = ["Unicode-3.0"], crate = "icu_provider" },
+    { allow = ["Unicode-3.0"], crate = "litemap" },
+    { allow = ["Unicode-3.0"], crate = "potential_utf" },
+    { allow = ["Unicode-3.0"], crate = "tinystr" },
+    { allow = ["Unicode-3.0"], crate = "unicode-ident" },
+    { allow = ["Unicode-3.0"], crate = "unicode-properties" },
+    { allow = ["Unicode-3.0"], crate = "writeable" },
+    { allow = ["Unicode-3.0"], crate = "yoke" },
+    { allow = ["Unicode-3.0"], crate = "yoke-derive" },
+    { allow = ["Unicode-3.0"], crate = "zerofrom" },
+    { allow = ["Unicode-3.0"], crate = "zerofrom-derive" },
+    { allow = ["Unicode-3.0"], crate = "zerotrie" },
+    { allow = ["Unicode-3.0"], crate = "zerovec" },
+    { allow = ["Unicode-3.0"], crate = "zerovec-derive" },
+    # Bundled open-source fonts inside egui default_fonts
+    { allow = ["OFL-1.1", "Ubuntu-font-1.0"], crate = "epaint_default_fonts" },
+]
+
+[licenses.private]
+ignore = false
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+
+# Explicitly forbid Tauri, WebView, and GTK/WebKit bindings.
+deny = [
+    { crate = "tauri", reason = "Pure Rust UI only (egui/eframe); Tauri is prohibited" },
+    { crate = "tauri-runtime", reason = "Pure Rust UI only (egui/eframe); Tauri is prohibited" },
+    { crate = "tauri-runtime-wry", reason = "Pure Rust UI only (egui/eframe); Tauri/WebView is prohibited" },
+    { crate = "wry", reason = "WebView is prohibited; use egui/eframe with wgpu" },
+    { crate = "webkit2gtk", reason = "WebView / LGPL GTK binding is prohibited" },
+    { crate = "webkit2gtk-sys", reason = "WebView / LGPL GTK binding is prohibited" },
+    { crate = "gtk", reason = "GTK/LGPL GUI bindings are prohibited" },
+    { crate = "gtk4", reason = "GTK/LGPL GUI bindings are prohibited" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

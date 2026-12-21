@@ -1,0 +1,56 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/app-desktop",
+    "crates/core-models",
+    "crates/core-capture",
+    "crates/core-annotate",
+    "crates/core-ocr",
+    "crates/core-export",
+]
+default-members = ["crates/app-desktop"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/cepljxiongjun/snap-grid"
+
+[workspace.dependencies]
+# Workspace internal crates
+core-models = { path = "crates/core-models" }
+core-capture = { path = "crates/core-capture" }
+core-annotate = { path = "crates/core-annotate" }
+core-ocr = { path = "crates/core-ocr" }
+core-export = { path = "crates/core-export" }
+
+# UI framework (pure Rust egui/eframe on egui-wgpu + winit, no Tauri/WebView)
+eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "wayland", "wgpu", "x11"] }
+egui = { version = "0.38.1", default-features = false, features = ["default_fonts"] }
+egui-wgpu = "0.38.1"
+
+# Screen capture & image/vector processing
+xcap = "0.10.2"
+image = { version = "0.25.10", default-features = false, features = ["bmp", "jpeg", "png", "webp"] }
+tiny-skia = "0.12.0"
+
+# Export & document conversion
+rust_xlsxwriter = "0.106.0"
+latex2mathml = "0.2.3"
+mitex = "0.2.4"
+
+# Concurrency (UI main thread <-> background workers, no IPC)
+crossbeam-channel = "0.5.17"
+
+# Serialization, error handling, and logging
+serde = { version = "1.0.230", features = ["derive"] }
+thiserror = "2.0.21"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

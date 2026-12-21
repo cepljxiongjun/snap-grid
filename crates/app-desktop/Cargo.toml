@@ -1,0 +1,28 @@
+[package]
+name = "app-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pure Rust desktop shell for snap-grid (eframe/egui-wgpu + crossbeam-channel)"
+
+[[bin]]
+name = "snap-grid"
+path = "src/main.rs"
+
+[dependencies]
+core-annotate.workspace = true
+core-capture.workspace = true
+core-export.workspace = true
+core-models.workspace = true
+core-ocr.workspace = true
+crossbeam-channel.workspace = true
+eframe.workspace = true
+egui.workspace = true
+egui-wgpu.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true
