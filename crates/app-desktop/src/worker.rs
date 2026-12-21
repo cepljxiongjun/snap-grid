@@ -22,6 +22,7 @@ pub enum WorkerCommand {
     CapturePrimary,
     CaptureAllForOverlay,
     CopyImage(ImageRegion),
+    PasteImageFromClipboard,
     CopyText(String),
     CopyHtml {
         html: String,
@@ -114,6 +115,12 @@ impl BackgroundWorker {
                                 region.width, region.height
                             )),
                             Err(err) => WorkerEvent::Error(err.to_string()),
+                        },
+                        WorkerCommand::PasteImageFromClipboard => match clipboard::paste_image() {
+                            Ok(region) => WorkerEvent::Captured(region),
+                            Err(err) => WorkerEvent::Error(format!(
+                                "剪贴板中无可用图片（{err}）；如需粘贴文字请先点击目标输入框再按 Ctrl+V"
+                            )),
                         },
                         WorkerCommand::CopyText(text) => match clipboard::copy_text(&text) {
                             Ok(()) => WorkerEvent::ClipboardCopied(format!(

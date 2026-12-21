@@ -1,8 +1,9 @@
-//! Optional OpenAI-compatible Multimodal Vision OCR backend (MIT / Apache-2.0, zero OpenSSL/C deps).
+//! Built-in Qwen-VL (通义千问 / 阿里云百炼 DashScope) & OpenAI-compatible Multimodal Vision OCR backend.
 //!
-//! Works with local Ollama (`http://127.0.0.1:11434/v1/chat/completions`, e.g., `qwen2.5vl` / `minicpm-v`),
-//! LM Studio, vLLM, or cloud OpenAI-compatible vision APIs (Qwen-VL, DeepSeek, GPT-4o, Gemini).
-//! On Windows, HTTPS & HTTP requests run natively through `winhttp.dll` (built-in OS TLS).
+//! Zero OpenSSL / zero C compiler dependencies (100% MIT / Apache-2.0):
+//! - **Windows**: Native `winhttp.dll` (built-in OS TLS supporting `https://dashscope.aliyuncs.com`
+//!   and local `http://127.0.0.1:11434` out of the box).
+//! - **Linux/macOS**: Built-in `std::net::TcpStream` for local `http://` servers (such as Ollama `qwen2.5vl`).
 
 use core_models::{
     FormulaDisplayMode, FormulaDocument, ImageRegion, RecognizedDocument, TableCell, TableDocument,
@@ -12,29 +13,93 @@ use serde_json::json;
 
 use crate::{OcrCapabilities, OcrEngine, OcrError, OcrMode, OcrOptions};
 
-/// Connection settings for an OpenAI-compatible Vision Chat Completions endpoint.
+/// Official Alibaba Cloud DashScope OpenAI-compatible Chat Completions endpoint.
+pub const DASHSCOPE_COMPATIBLE_ENDPOINT: &str =
+    "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions";
+
+/// Built-in Qwen-VL & local Ollama presets for one-click configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisionPreset {
+    /// DashScope `qwen-vl-ocr-latest` — specialized OCR model for Chinese/English/codes/tables/formulas.
+    QwenVlOcr,
+    /// DashScope `qwen-vl-max-latest` — flagship Qwen vision model.
+    QwenVlMax,
+    /// DashScope `qwen-vl-plus-latest` — fast & cost-effective Qwen vision model.
+    QwenVlPlus,
+    /// DashScope `qwen2.5-vl-72b-instruct` — open-weights Qwen2.5-VL 72B.
+    Qwen25Vl72B,
+    /// Local Ollama `qwen2.5vl:7b` (`http://127.0.0.1:11434/v1/chat/completions`, offline).
+    OllamaQwenVl,
+}
+
+impl VisionPreset {
+    pub const ALL: [Self; 5] = [
+        Self::QwenVlOcr,
+        Self::QwenVlMax,
+        Self::QwenVlPlus,
+        Self::Qwen25Vl72B,
+        Self::OllamaQwenVl,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::QwenVlOcr => "千问 OCR 专用",
+            Self::QwenVlMax => "千问 Max",
+            Self::QwenVlPlus => "千问 Plus",
+            Self::Qwen25Vl72B => "Qwen2.5-VL-72B",
+            Self::OllamaQwenVl => "本地 Ollama 千问",
+        }
+    }
+
+    pub fn endpoint(self) -> &'static str {
+        match self {
+            Self::OllamaQwenVl => "http://127.0.0.1:11434/v1/chat/completions",
+            _ => DASHSCOPE_COMPATIBLE_ENDPOINT,
+        }
+    }
+
+    pub fn model(self) -> &'static str {
+        match self {
+            Self::QwenVlOcr => "qwen-vl-ocr-latest",
+            Self::QwenVlMax => "qwen-vl-max-latest",
+            Self::QwenVlPlus => "qwen-vl-plus-latest",
+            Self::Qwen25Vl72B => "qwen2.5-vl-72b-instruct",
+            Self::OllamaQwenVl => "qwen2.5vl:7b",
+        }
+    }
+}
+
+/// Connection settings for Qwen-VL / DashScope or any OpenAI-compatible Vision endpoint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VisionApiConfig {
-    /// Full chat completions URL, e.g. `http://127.0.0.1:11434/v1/chat/completions`
-    /// or `https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions`.
+    /// Full chat completions URL, defaulting to Alibaba Cloud DashScope (`qwen-vl-ocr-latest`).
     pub endpoint: String,
-    /// Optional Bearer API key (may be empty for local Ollama / LM Studio).
+    /// Bearer API key (DashScope `sk-...`, or empty for local Ollama).
     pub api_key: String,
-    /// Vision model name, e.g. `qwen2.5vl:7b`, `qwen-vl-max`, `gpt-4o-mini`.
+    /// Vision model name, e.g. `qwen-vl-ocr-latest`, `qwen-vl-max-latest`, `qwen2.5vl:7b`.
     pub model: String,
 }
 
 impl Default for VisionApiConfig {
     fn default() -> Self {
+        let env_key = std::env::var("DASHSCOPE_API_KEY").unwrap_or_default();
         Self {
-            endpoint: "http://127.0.0.1:11434/v1/chat/completions".to_owned(),
-            api_key: String::new(),
-            model: "qwen2.5vl:7b".to_owned(),
+            endpoint: VisionPreset::QwenVlOcr.endpoint().to_owned(),
+            api_key: env_key,
+            model: VisionPreset::QwenVlOcr.model().to_owned(),
         }
     }
 }
 
-/// High-precision OCR engine delegating image transcription to an OpenAI-compatible Vision model.
+impl VisionApiConfig {
+    /// Applies a [`VisionPreset`] to `endpoint` and `model` while preserving the user's `api_key`.
+    pub fn apply_preset(&mut self, preset: VisionPreset) {
+        self.endpoint = preset.endpoint().to_owned();
+        self.model = preset.model().to_owned();
+    }
+}
+
+/// High-precision OCR engine powered by Qwen-VL (DashScope) or any OpenAI-compatible Vision model.
 #[derive(Debug, Clone)]
 pub struct OpenAiVisionOcrEngine {
     config: VisionApiConfig,
@@ -48,11 +113,11 @@ impl OpenAiVisionOcrEngine {
 
 impl OcrEngine for OpenAiVisionOcrEngine {
     fn id(&self) -> &'static str {
-        "openai-vision"
+        "qwen-vision"
     }
 
     fn display_name(&self) -> &'static str {
-        "高精度视觉模型 OCR（兼容 OpenAI / Ollama）"
+        "通义千问 Qwen-VL 视觉 OCR"
     }
 
     fn capabilities(&self) -> OcrCapabilities {
@@ -73,8 +138,15 @@ impl OcrEngine for OpenAiVisionOcrEngine {
         let model = self.config.model.trim();
         if endpoint.is_empty() || model.is_empty() {
             return Err(OcrError::Unavailable(
-                "openai-vision",
-                "请先填写视觉模型接口地址（Endpoint）与模型名称（Model）".to_owned(),
+                "qwen-vision",
+                "请先填写接口 URL 与千问模型名称".to_owned(),
+            ));
+        }
+
+        if endpoint.contains("dashscope.aliyuncs.com") && self.config.api_key.trim().is_empty() {
+            return Err(OcrError::Unavailable(
+                "qwen-vision",
+                "使用阿里云百炼通义千问 API 需要填写 DashScope API Key（支持 Ctrl+V 粘贴，或切换到「本地 Ollama 千问」）".to_owned(),
             ));
         }
 
@@ -85,7 +157,7 @@ impl OcrEngine for OpenAiVisionOcrEngine {
 
         let prompt = match options.mode {
             OcrMode::Table => {
-                "请精确识别图片中的表格内容，逐字符忠实转录（特别注意区分英文字母 X、数字 0/O、编号与中文），只输出标准 GitHub Markdown 表格（| 列1 | 列2 |），不要输出任何额外解释或代码块标记。"
+                "请精确识别图片中的表格内容，逐字符忠实转录（特别注意区分英文字母 X 与 *、数字 0 与 O、序列号编号如 SOMX000938 与中文），只输出标准 GitHub Markdown 表格（| 列1 | 列2 |），不要输出任何额外解释或代码块标记。"
             }
             OcrMode::Formula => {
                 "请精确识别图片中的数学公式，只输出纯 LaTeX 代码（不要包含 $$ 或 ```latex 包裹，不要输出解释）。"
@@ -102,8 +174,14 @@ impl OcrEngine for OpenAiVisionOcrEngine {
                 {
                     "role": "user",
                     "content": [
-                        { "type": "text", "text": prompt },
-                        { "type": "image_url", "image_url": { "url": data_url } }
+                        {
+                            "type": "image_url",
+                            "image_url": { "url": data_url }
+                        },
+                        {
+                            "type": "text",
+                            "text": prompt
+                        }
                     ]
                 }
             ]
@@ -112,33 +190,48 @@ impl OcrEngine for OpenAiVisionOcrEngine {
         let body_bytes = serde_json::to_vec(&body)
             .map_err(|e| OcrError::RecognitionFailed(format!("JSON 序列化失败: {e}")))?;
 
-        let timeout_ms = options.timeout_ms.unwrap_or(30_000).min(120_000) as u32;
-        let response_bytes =
+        let timeout_ms = options.timeout_ms.unwrap_or(45_000).min(120_000) as u32;
+        let (status, response_bytes) =
             http_post_json(endpoint, self.config.api_key.trim(), &body_bytes, timeout_ms)?;
 
-        let parsed: serde_json::Value = serde_json::from_slice(&response_bytes)
-            .map_err(|e| OcrError::RecognitionFailed(format!("解析接口 JSON 响应失败: {e}")))?;
+        let parsed: serde_json::Value = serde_json::from_slice(&response_bytes).map_err(|e| {
+            let preview = String::from_utf8_lossy(&response_bytes);
+            let snippet: String = preview.chars().take(180).collect();
+            OcrError::RecognitionFailed(format!("HTTP {status} 响应不是有效 JSON ({e}): {snippet}"))
+        })?;
 
         if let Some(err_msg) = parsed
             .pointer("/error/message")
             .and_then(|v| v.as_str())
+            .or_else(|| parsed.get("message").and_then(|v| v.as_str()))
         {
-            return Err(OcrError::RecognitionFailed(format!("API 错误: {err_msg}")));
+            return Err(OcrError::RecognitionFailed(format!(
+                "千问 API 错误 (HTTP {status}): {err_msg}"
+            )));
         }
 
-        let content = parsed
-            .pointer("/choices/0/message/content")
-            .and_then(|v| v.as_str())
-            .map(strip_markdown_fences)
-            .ok_or_else(|| {
-                OcrError::RecognitionFailed("接口未返回 choices[0].message.content".to_owned())
-            })?;
+        if status >= 400 {
+            let hint = match status {
+                401 | 403 => "API Key 无效或无权限，请检查 DashScope API Key",
+                404 => "接口 URL 或模型名称不存在",
+                429 => "请求频率或额度已达上限",
+                _ => "服务端返回错误状态码",
+            };
+            return Err(OcrError::RecognitionFailed(format!(
+                "HTTP {status}：{hint}"
+            )));
+        }
+
+        let raw_content = extract_message_content(&parsed).ok_or_else(|| {
+            OcrError::RecognitionFailed("模型未返回 choices[0].message.content 内容".to_owned())
+        })?;
+        let content = strip_markdown_fences(&raw_content);
 
         match options.mode {
             OcrMode::Table => {
                 let table = parse_markdown_table(
                     &content,
-                    Some(format!("视觉识别表格 {}x{}", image.width, image.height)),
+                    Some(format!("千问识别表格 {}x{}", image.width, image.height)),
                 );
                 if table.rows == 0 {
                     Ok(RecognizedDocument::PlainText(content))
@@ -147,11 +240,7 @@ impl OcrEngine for OpenAiVisionOcrEngine {
                 }
             }
             OcrMode::Formula => {
-                let cleaned = content
-                    .trim()
-                    .trim_matches('$')
-                    .trim()
-                    .to_owned();
+                let cleaned = content.trim().trim_matches('$').trim().to_owned();
                 Ok(RecognizedDocument::Formula(FormulaDocument::from_latex(
                     cleaned,
                     FormulaDisplayMode::Block,
@@ -162,14 +251,30 @@ impl OcrEngine for OpenAiVisionOcrEngine {
     }
 }
 
-/// Strips optional ```markdown / ```latex fences returned by some vision LLMs.
+/// Extracts assistant text from either string `content` or multimodal array `[{"type":"text","text":"..."}]`.
+fn extract_message_content(parsed: &serde_json::Value) -> Option<String> {
+    let content = parsed.pointer("/choices/0/message/content")?;
+    if let Some(s) = content.as_str() {
+        return Some(s.to_owned());
+    }
+    if let Some(arr) = content.as_array() {
+        let joined: String = arr
+            .iter()
+            .filter_map(|part| part.get("text").and_then(|t| t.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !joined.is_empty() {
+            return Some(joined);
+        }
+    }
+    None
+}
+
+/// Strips optional ```markdown / ```latex fences returned by vision LLMs.
 fn strip_markdown_fences(raw: &str) -> String {
     let trimmed = raw.trim();
     if let Some(rest) = trimmed.strip_prefix("```") {
-        let after_lang = rest
-            .find('\n')
-            .map(|idx| &rest[idx + 1..])
-            .unwrap_or(rest);
+        let after_lang = rest.find('\n').map(|idx| &rest[idx + 1..]).unwrap_or(rest);
         after_lang
             .trim_end()
             .strip_suffix("```")
@@ -284,9 +389,9 @@ fn parse_http_url(url: &str) -> Result<ParsedUrl<'_>, OcrError> {
     };
     let (host, port) = match authority.rsplit_once(':') {
         Some((h, p)) if !h.contains(']') => {
-            let port = p.parse::<u16>().map_err(|_| {
-                OcrError::RecognitionFailed(format!("无效端口号: {p}"))
-            })?;
+            let port = p
+                .parse::<u16>()
+                .map_err(|_| OcrError::RecognitionFailed(format!("无效端口号: {p}")))?;
             (h, port)
         }
         _ => (authority, if https { 443 } else { 80 }),
@@ -311,13 +416,14 @@ fn http_post_json(
     api_key: &str,
     body: &[u8],
     timeout_ms: u32,
-) -> Result<Vec<u8>, OcrError> {
+) -> Result<(u32, Vec<u8>), OcrError> {
     use std::ptr::{null, null_mut};
 
     use windows_sys::Win32::Networking::WinHttp::{
-        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WinHttpCloseHandle,
-        WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
-        WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER,
+        WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen,
+        WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData,
+        WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
     };
 
     fn wide_null(s: &str) -> Vec<u16> {
@@ -397,23 +503,32 @@ fn http_post_json(
         );
         if sent == 0 {
             return Err(OcrError::RecognitionFailed(
-                "发送 HTTP 请求失败，请检查网络、代理或本地模型服务是否已启动".to_owned(),
+                "发送 HTTP 请求失败，请检查网络、代理或本地 Ollama 服务是否已启动".to_owned(),
             ));
         }
 
         if WinHttpReceiveResponse(req.0, null_mut()) == 0 {
             return Err(OcrError::RecognitionFailed(
-                "等待模型接口响应超时或连接中断".to_owned(),
+                "等待千问模型接口响应超时或连接中断".to_owned(),
             ));
         }
+
+        let mut status_code: u32 = 200;
+        let mut status_len = std::mem::size_of::<u32>() as u32;
+        WinHttpQueryHeaders(
+            req.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            null(),
+            (&mut status_code as *mut u32) as *mut core::ffi::c_void,
+            &mut status_len,
+            null_mut(),
+        );
 
         let mut response = Vec::new();
         loop {
             let mut avail = 0u32;
             if WinHttpQueryDataAvailable(req.0, &mut avail) == 0 {
-                return Err(OcrError::RecognitionFailed(
-                    "读取响应长度失败".to_owned(),
-                ));
+                return Err(OcrError::RecognitionFailed("读取响应长度失败".to_owned()));
             }
             if avail == 0 {
                 break;
@@ -432,7 +547,7 @@ fn http_post_json(
             response.extend_from_slice(&chunk[..read as usize]);
         }
 
-        Ok(response)
+        Ok((status_code, response))
     }
 }
 
@@ -442,7 +557,7 @@ fn http_post_json(
     api_key: &str,
     body: &[u8],
     timeout_ms: u32,
-) -> Result<Vec<u8>, OcrError> {
+) -> Result<(u32, Vec<u8>), OcrError> {
     use std::io::{Read, Write};
     use std::net::TcpStream;
     use std::time::Duration;
@@ -450,8 +565,8 @@ fn http_post_json(
     let parsed = parse_http_url(url)?;
     if parsed.https {
         return Err(OcrError::Unavailable(
-            "openai-vision",
-            "非 Windows 平台当前仅内置本地 http:// 视觉模型连接（如 Ollama http://127.0.0.1:11434）；Windows 端原生支持 https://".to_owned(),
+            "qwen-vision",
+            "Linux/macOS 当前内置本地 http:// 视觉模型连接（如 Ollama http://127.0.0.1:11434）；Windows 端原生支持 https://dashscope.aliyuncs.com".to_owned(),
         ));
     }
 
@@ -485,7 +600,14 @@ fn http_post_json(
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
         .ok_or_else(|| OcrError::RecognitionFailed("无效的 HTTP 响应格式".to_owned()))?;
-    Ok(raw[split + 4..].to_vec())
+    let header_str = String::from_utf8_lossy(&raw[..split]);
+    let status = header_str
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u32>().ok())
+        .unwrap_or(200);
+    Ok((status, raw[split + 4..].to_vec()))
 }
 
 #[cfg(test)]
@@ -493,11 +615,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn encodes_base64_and_parses_markdown_table() {
+    fn encodes_base64_parses_array_content_and_markdown_table() {
         assert_eq!(encode_base64(b"SnapGrid"), "U25hcEdyaWQ=");
-        let md = "```markdown\n| 编号 | 名称 |\n| --- | --- |\n| SOMX000938 | 测试项 |\n```";
-        let cleaned = strip_markdown_fences(md);
-        let table = parse_markdown_table(&cleaned, None);
+
+        let resp = json!({
+            "choices": [{
+                "message": {
+                    "content": [
+                        { "type": "text", "text": "| 编号 | 名称 |\n| --- | --- |\n| SOMX000938 | 测试项 |" }
+                    ]
+                }
+            }]
+        });
+        let extracted = extract_message_content(&resp).expect("array content extracted");
+        let table = parse_markdown_table(&strip_markdown_fences(&extracted), None);
         assert_eq!((table.rows, table.cols), (2, 2));
         assert_eq!(
             table.cell_at(1, 0).map(|c| c.text.as_str()),

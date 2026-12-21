@@ -22,7 +22,10 @@ pub use preprocess::{PreprocessedOcrImage, preprocess_for_ocr};
 pub use table_layout::{
     PositionedWord, cluster_words_into_table, merge_bilingual_words, words_to_plain_text,
 };
-pub use vision_http::{OpenAiVisionOcrEngine, VisionApiConfig, parse_markdown_table};
+pub use vision_http::{
+    DASHSCOPE_COMPATIBLE_ENDPOINT, OpenAiVisionOcrEngine, VisionApiConfig, VisionPreset,
+    parse_markdown_table,
+};
 
 /// Recognition mode requested by the caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]

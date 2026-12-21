@@ -8,10 +8,11 @@ use core_export::{ExportFormat, ExportPayload};
 use core_models::{
     FormulaDisplayMode, ImageRegion, MonitorDescriptor, RecognizedDocument, RectI32,
 };
-use core_ocr::{OcrMode, OcrOptions, VisionApiConfig};
+use core_ocr::{OcrMode, OcrOptions, VisionApiConfig, VisionPreset};
 use egui::{ColorImage, TextureHandle, TextureOptions, Vec2};
 use tracing::info;
 
+use crate::config::AppConfig;
 use crate::fonts;
 use crate::hotkey::{HotkeyAction, HotkeyManager, create_platform_hotkeys};
 use crate::overlay::{OverlayOutcome, OverlaySession};
@@ -59,6 +60,7 @@ pub struct SnapGridApp {
     ocr_enhance_image: bool,
     use_vision_api: bool,
     vision_config: VisionApiConfig,
+    show_api_key: bool,
     annotations: AnnotationStack,
     overlay_session: OverlaySession,
     pin_manager: PinManager,
@@ -70,6 +72,7 @@ impl SnapGridApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
         let cjk_font_loaded = fonts::install_cjk_system_fonts(&cc.egui_ctx).is_some();
+        let saved = AppConfig::load();
 
         let worker = BackgroundWorker::spawn(cc.egui_ctx.clone());
         let tray = create_platform_tray(cc.egui_ctx.clone());
@@ -80,7 +83,11 @@ impl SnapGridApp {
 
         let status_line = format!(
             "就绪 | OCR: {} | 托盘: {} | 热键: {}",
-            worker.ocr_engine_name(),
+            if saved.use_vision_api {
+                "通义千问 Qwen-VL"
+            } else {
+                worker.ocr_engine_name()
+            },
             tray.backend_name(),
             hotkeys.backend_name()
         );
@@ -96,14 +103,31 @@ impl SnapGridApp {
             last_export_format: None,
             last_export_preview: String::new(),
             ocr_lang_preset: OcrLangPreset::ZhAndEn,
-            ocr_enhance_image: true,
-            use_vision_api: false,
-            vision_config: VisionApiConfig::default(),
+            ocr_enhance_image: saved.ocr_enhance_image,
+            use_vision_api: saved.use_vision_api,
+            vision_config: saved.vision_config,
+            show_api_key: false,
             annotations: AnnotationStack::new(),
             overlay_session: OverlaySession::new(),
             pin_manager: PinManager::new(),
             cjk_font_loaded,
             status_line,
+        }
+    }
+
+    fn save_config(&mut self) {
+        let cfg = AppConfig {
+            use_vision_api: self.use_vision_api,
+            ocr_enhance_image: self.ocr_enhance_image,
+            vision_config: self.vision_config.clone(),
+        };
+        match cfg.save() {
+            Ok(path) => {
+                self.status_line = format!("配置已保存至 {}", path.display());
+            }
+            Err(err) => {
+                self.status_line = format!("保存配置失败：{err}");
+            }
         }
     }
 
@@ -363,6 +387,15 @@ impl eframe::App for SnapGridApp {
         let ctx = ui.ctx().clone();
         self.drain_events(&ctx);
 
+        // 全局 Ctrl+V：当前未聚焦文字输入框时，直接从系统剪贴板粘贴图片用于预览 / 贴图 / OCR。
+        // 当聚焦输入框（如 API Key、URL、表格单元格）时，由 eframe `clipboard` 特性原生处理文字粘贴。
+        if !ctx.egui_wants_keyboard_input()
+            && ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::V))
+        {
+            self.worker.send(WorkerCommand::PasteImageFromClipboard);
+            self.status_line = "正在从剪贴板读取图片...".to_owned();
+        }
+
         egui::Panel::top("top_bar").show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.heading("SnapGrid");
@@ -370,6 +403,10 @@ impl eframe::App for SnapGridApp {
                 if ui.button("冻结截屏").clicked() {
                     self.worker.send(WorkerCommand::CaptureAllForOverlay);
                     self.status_line = "正在抓取全部显示器以进入冻结选区模式...".to_owned();
+                }
+                if ui.button("粘贴图片 (Ctrl+V)").clicked() {
+                    self.worker.send(WorkerCommand::PasteImageFromClipboard);
+                    self.status_line = "正在从剪贴板读取图片...".to_owned();
                 }
                 if ui.button("演示遮罩").clicked() {
                     self.overlay_session.open_synthetic_demo(&ctx);
@@ -548,7 +585,7 @@ impl eframe::App for SnapGridApp {
                     ui.strong(format!(
                         "OCR 识别与二次校对（{}）",
                         if self.use_vision_api {
-                            "高精度视觉模型 OCR"
+                            "通义千问 Qwen-VL 视觉 OCR"
                         } else {
                             self.worker.ocr_engine_name()
                         }
@@ -559,7 +596,7 @@ impl eframe::App for SnapGridApp {
                         ui.selectable_value(
                             &mut self.use_vision_api,
                             true,
-                            "视觉模型 API / Ollama",
+                            "通义千问 Qwen-VL / 视觉 API",
                         );
                     });
                     if !self.use_vision_api {
@@ -582,6 +619,16 @@ impl eframe::App for SnapGridApp {
                             "图像增强预处理（3×放大 / 深色反转 / 去色边锐化，大幅提升编号与小字准确率）",
                         );
                     } else {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("千问预设：");
+                            for preset in VisionPreset::ALL {
+                                let selected = self.vision_config.model == preset.model()
+                                    && self.vision_config.endpoint == preset.endpoint();
+                                if ui.selectable_label(selected, preset.label()).clicked() {
+                                    self.vision_config.apply_preset(preset);
+                                }
+                            }
+                        });
                         egui::Grid::new("vision_api_grid")
                             .num_columns(2)
                             .spacing([6.0, 4.0])
@@ -599,12 +646,25 @@ impl eframe::App for SnapGridApp {
                                 );
                                 ui.end_row();
                                 ui.label("API Key：");
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.vision_config.api_key)
-                                        .password(true)
-                                        .hint_text("本地 Ollama 可留空")
-                                        .desired_width(f32::INFINITY),
-                                );
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(
+                                            &mut self.vision_config.api_key,
+                                        )
+                                        .password(!self.show_api_key)
+                                        .hint_text("支持 Ctrl+V 粘贴 DashScope sk-...（本地 Ollama 可留空）")
+                                        .desired_width(220.0),
+                                    );
+                                    if ui
+                                        .small_button(if self.show_api_key { "隐藏" } else { "显示" })
+                                        .clicked()
+                                    {
+                                        self.show_api_key = !self.show_api_key;
+                                    }
+                                    if ui.small_button("保存配置").clicked() {
+                                        self.save_config();
+                                    }
+                                });
                                 ui.end_row();
                             });
                     }

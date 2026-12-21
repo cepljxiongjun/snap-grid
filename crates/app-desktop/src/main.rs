@@ -2,6 +2,7 @@
 
 mod app;
 mod clipboard;
+mod config;
 mod fonts;
 mod hotkey;
 mod overlay;
