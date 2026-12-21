@@ -45,6 +45,19 @@ impl AppConfig {
         match std::fs::read_to_string(&path) {
             Ok(raw) => match serde_json::from_str::<Self>(&raw) {
                 Ok(mut cfg) => {
+                    // Auto-migrate retired DashScope `-latest` OCR aliases to stable IDs.
+                    match cfg.vision_config.model.as_str() {
+                        "qwen-vl-ocr-latest" => {
+                            cfg.vision_config.model = "qwen-vl-ocr".to_owned();
+                        }
+                        "qwen-vl-max-latest" => {
+                            cfg.vision_config.model = "qwen-vl-max".to_owned();
+                        }
+                        "qwen-vl-plus-latest" => {
+                            cfg.vision_config.model = "qwen-vl-plus".to_owned();
+                        }
+                        _ => {}
+                    }
                     // Fill from DASHSCOPE_API_KEY env var if saved key is blank.
                     if cfg.vision_config.api_key.trim().is_empty()
                         && let Ok(env_key) = std::env::var("DASHSCOPE_API_KEY")

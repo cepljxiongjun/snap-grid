@@ -20,14 +20,14 @@ pub const DASHSCOPE_COMPATIBLE_ENDPOINT: &str =
 /// Built-in Qwen-VL & local Ollama presets for one-click configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VisionPreset {
-    /// DashScope `qwen-vl-ocr-latest` — specialized OCR model for Chinese/English/codes/tables/formulas.
+    /// DashScope `qwen-vl-ocr` — stable OCR model for Chinese/English/codes/tables/formulas.
     QwenVlOcr,
-    /// DashScope `qwen-vl-max-latest` — flagship Qwen vision model.
+    /// DashScope `qwen3.5-ocr` — newest flagship Qwen OCR model (China Beijing region).
+    Qwen35Ocr,
+    /// DashScope `qwen-vl-max` — flagship Qwen general vision model.
     QwenVlMax,
-    /// DashScope `qwen-vl-plus-latest` — fast & cost-effective Qwen vision model.
+    /// DashScope `qwen-vl-plus` — fast & cost-effective Qwen vision model.
     QwenVlPlus,
-    /// DashScope `qwen2.5-vl-72b-instruct` — open-weights Qwen2.5-VL 72B.
-    Qwen25Vl72B,
     /// Local Ollama `qwen2.5vl:7b` (`http://127.0.0.1:11434/v1/chat/completions`, offline).
     OllamaQwenVl,
 }
@@ -35,18 +35,18 @@ pub enum VisionPreset {
 impl VisionPreset {
     pub const ALL: [Self; 5] = [
         Self::QwenVlOcr,
+        Self::Qwen35Ocr,
         Self::QwenVlMax,
         Self::QwenVlPlus,
-        Self::Qwen25Vl72B,
         Self::OllamaQwenVl,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::QwenVlOcr => "千问 OCR 专用",
+            Self::QwenVlOcr => "千问 OCR (qwen-vl-ocr)",
+            Self::Qwen35Ocr => "千问 3.5 OCR",
             Self::QwenVlMax => "千问 Max",
             Self::QwenVlPlus => "千问 Plus",
-            Self::Qwen25Vl72B => "Qwen2.5-VL-72B",
             Self::OllamaQwenVl => "本地 Ollama 千问",
         }
     }
@@ -60,10 +60,10 @@ impl VisionPreset {
 
     pub fn model(self) -> &'static str {
         match self {
-            Self::QwenVlOcr => "qwen-vl-ocr-latest",
-            Self::QwenVlMax => "qwen-vl-max-latest",
-            Self::QwenVlPlus => "qwen-vl-plus-latest",
-            Self::Qwen25Vl72B => "qwen2.5-vl-72b-instruct",
+            Self::QwenVlOcr => "qwen-vl-ocr",
+            Self::Qwen35Ocr => "qwen3.5-ocr",
+            Self::QwenVlMax => "qwen-vl-max",
+            Self::QwenVlPlus => "qwen-vl-plus",
             Self::OllamaQwenVl => "qwen2.5vl:7b",
         }
     }
@@ -134,16 +134,17 @@ impl OcrEngine for OpenAiVisionOcrEngine {
         image: &ImageRegion,
         options: &OcrOptions,
     ) -> Result<RecognizedDocument, OcrError> {
-        let endpoint = self.config.endpoint.trim();
+        let raw_endpoint = self.config.endpoint.trim();
         let model = self.config.model.trim();
-        if endpoint.is_empty() || model.is_empty() {
+        if raw_endpoint.is_empty() || model.is_empty() {
             return Err(OcrError::Unavailable(
                 "qwen-vision",
                 "请先填写接口 URL 与千问模型名称".to_owned(),
             ));
         }
+        let endpoint = normalize_chat_completions_url(raw_endpoint);
 
-        if endpoint.contains("dashscope.aliyuncs.com") && self.config.api_key.trim().is_empty() {
+        if endpoint.contains("dashscope") && self.config.api_key.trim().is_empty() {
             return Err(OcrError::Unavailable(
                 "qwen-vision",
                 "使用阿里云百炼通义千问 API 需要填写 DashScope API Key（支持 Ctrl+V 粘贴，或切换到「本地 Ollama 千问」）".to_owned(),
@@ -192,35 +193,52 @@ impl OcrEngine for OpenAiVisionOcrEngine {
 
         let timeout_ms = options.timeout_ms.unwrap_or(45_000).min(120_000) as u32;
         let (status, response_bytes) =
-            http_post_json(endpoint, self.config.api_key.trim(), &body_bytes, timeout_ms)?;
+            http_post_json(&endpoint, self.config.api_key.trim(), &body_bytes, timeout_ms)?;
 
-        let parsed: serde_json::Value = serde_json::from_slice(&response_bytes).map_err(|e| {
-            let preview = String::from_utf8_lossy(&response_bytes);
-            let snippet: String = preview.chars().take(180).collect();
-            OcrError::RecognitionFailed(format!("HTTP {status} 响应不是有效 JSON ({e}): {snippet}"))
-        })?;
+        let parsed_res = serde_json::from_slice::<serde_json::Value>(&response_bytes);
 
-        if let Some(err_msg) = parsed
-            .pointer("/error/message")
-            .and_then(|v| v.as_str())
-            .or_else(|| parsed.get("message").and_then(|v| v.as_str()))
+        if let Ok(ref parsed) = parsed_res
+            && let Some(err_msg) = parsed
+                .pointer("/error/message")
+                .and_then(|v| v.as_str())
+                .or_else(|| parsed.get("message").and_then(|v| v.as_str()))
         {
             return Err(OcrError::RecognitionFailed(format!(
-                "千问 API 错误 (HTTP {status}): {err_msg}"
+                "千问 API 错误 (HTTP {status}，模型 {model}): {err_msg}"
             )));
         }
 
         if status >= 400 {
             let hint = match status {
-                401 | 403 => "API Key 无效或无权限，请检查 DashScope API Key",
-                404 => "接口 URL 或模型名称不存在",
+                401 | 403 => "API Key 无效或无权限，请检查 DashScope API Key（北京/新加坡地域 Key 需对应各自接口地址）",
+                404 => "接口路径或模型名称不存在（请确认模型为 qwen-vl-ocr / qwen3.5-ocr / qwen-vl-max，且接口以 /chat/completions 结尾）",
                 429 => "请求频率或额度已达上限",
                 _ => "服务端返回错误状态码",
             };
+            let body_preview: String = String::from_utf8_lossy(&response_bytes)
+                .trim()
+                .chars()
+                .take(160)
+                .collect();
+            let detail = if body_preview.is_empty() {
+                String::new()
+            } else {
+                format!(" | 响应: {body_preview}")
+            };
             return Err(OcrError::RecognitionFailed(format!(
-                "HTTP {status}：{hint}"
+                "HTTP {status}（URL: {endpoint}，模型: {model}）：{hint}{detail}"
             )));
         }
+
+        let parsed = parsed_res.map_err(|e| {
+            let preview: String = String::from_utf8_lossy(&response_bytes)
+                .chars()
+                .take(180)
+                .collect();
+            OcrError::RecognitionFailed(format!(
+                "HTTP {status} 响应不是有效 JSON ({e}) [URL: {endpoint}]: {preview}"
+            ))
+        })?;
 
         let raw_content = extract_message_content(&parsed).ok_or_else(|| {
             OcrError::RecognitionFailed("模型未返回 choices[0].message.content 内容".to_owned())
@@ -610,9 +628,52 @@ fn http_post_json(
     Ok((status, raw[split + 4..].to_vec()))
 }
 
+/// Normalizes OpenAI-compatible base URLs so users can paste either a full
+/// `.../chat/completions` URL or a base URL like `https://dashscope.aliyuncs.com/compatible-mode/v1`
+/// or `http://127.0.0.1:11434`.
+pub fn normalize_chat_completions_url(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.ends_with("/chat/completions") {
+        return trimmed.to_owned();
+    }
+    if trimmed.ends_with("/v1") || trimmed.ends_with("/compatible-mode/v1") {
+        return format!("{trimmed}/chat/completions");
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        && !rest.contains('/')
+    {
+        return format!("{trimmed}/v1/chat/completions");
+    }
+    trimmed.to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalizes_dashscope_and_ollama_base_urls() {
+        assert_eq!(
+            normalize_chat_completions_url("https://dashscope.aliyuncs.com/compatible-mode/v1"),
+            "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
+        );
+        assert_eq!(
+            normalize_chat_completions_url("https://dashscope.aliyuncs.com/compatible-mode/v1/"),
+            "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
+        );
+        assert_eq!(
+            normalize_chat_completions_url("http://127.0.0.1:11434"),
+            "http://127.0.0.1:11434/v1/chat/completions"
+        );
+        assert_eq!(
+            normalize_chat_completions_url(
+                "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
+            ),
+            "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
+        );
+    }
 
     #[test]
     fn encodes_base64_parses_array_content_and_markdown_table() {
