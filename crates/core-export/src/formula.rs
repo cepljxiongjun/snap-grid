@@ -12,10 +12,10 @@ pub fn export_formula_latex(formula: &FormulaDocument) -> String {
     }
 }
 
-/// Converts a [`FormulaDocument`]'s LaTeX payload into MathML via [`latex2mathml`].
+/// Converts a [`FormulaDocument`]'s LaTeX payload into Word-compatible MathML via [`latex2mathml`].
 pub fn export_formula_mathml(formula: &FormulaDocument) -> Result<String, ExportError> {
     if let Some(cached) = &formula.mathml {
-        return Ok(cached.clone());
+        return Ok(ensure_mathml_xmlns(cached));
     }
 
     let style = match formula.display_mode {
@@ -23,8 +23,21 @@ pub fn export_formula_mathml(formula: &FormulaDocument) -> Result<String, Export
         FormulaDisplayMode::Block => DisplayStyle::Block,
     };
 
-    latex2mathml::latex_to_mathml(&formula.latex, style)
-        .map_err(|err| ExportError::MathMl(err.to_string()))
+    let raw = latex2mathml::latex_to_mathml(&formula.latex, style)
+        .map_err(|err| ExportError::MathMl(err.to_string()))?;
+    Ok(ensure_mathml_xmlns(&raw))
+}
+
+/// Ensures the `<math>` root element carries the W3C MathML namespace required by Microsoft Word.
+fn ensure_mathml_xmlns(mathml: &str) -> String {
+    if mathml.contains("xmlns=\"http://www.w3.org/1998/Math/MathML\"") {
+        return mathml.to_owned();
+    }
+    mathml.replacen(
+        "<math",
+        "<math xmlns=\"http://www.w3.org/1998/Math/MathML\"",
+        1,
+    )
 }
 
 /// Converts a [`FormulaDocument`]'s LaTeX payload into Typst math syntax via [`mitex`].
@@ -49,6 +62,7 @@ mod tests {
 
         let mathml = export_formula_mathml(&doc).expect("mathml conversion should succeed");
         assert!(mathml.contains("<math"));
+        assert!(mathml.contains("xmlns=\"http://www.w3.org/1998/Math/MathML\""));
         assert!(mathml.contains("<mfrac>"));
 
         let typst = export_formula_typst(&doc).expect("typst conversion should succeed");

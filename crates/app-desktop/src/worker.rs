@@ -5,9 +5,9 @@ use std::path::PathBuf;
 use std::thread::{self, JoinHandle};
 
 use core_capture::{DesktopSnapshot, ScreenCapturer, XcapCapturer};
-use core_export::{ExportFormat, ExportPayload, export_document};
-use core_models::{ImageRegion, MonitorDescriptor, RecognizedDocument};
-use core_ocr::{OcrEngine, OcrOptions, StubOcrEngine};
+use core_export::{ExportFormat, ExportPayload, export_document, export_table_xlsx_file};
+use core_models::{ImageRegion, MonitorDescriptor, RecognizedDocument, TableDocument};
+use core_ocr::{OcrEngine, OcrOptions, default_platform_ocr_engine};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use tracing::{debug, error, info};
 
@@ -29,6 +29,10 @@ pub enum WorkerCommand {
         image: ImageRegion,
         path: PathBuf,
     },
+    SaveXlsx {
+        table: TableDocument,
+        path: PathBuf,
+    },
     RunOcr {
         image: ImageRegion,
         options: OcrOptions,
@@ -48,7 +52,11 @@ pub enum WorkerEvent {
     OverlaySnapshotReady(DesktopSnapshot),
     ClipboardCopied(String),
     PngSaved(PathBuf),
-    OcrCompleted(RecognizedDocument),
+    XlsxSaved(PathBuf),
+    OcrCompleted {
+        engine_name: &'static str,
+        document: RecognizedDocument,
+    },
     ExportCompleted {
         format: ExportFormat,
         payload: ExportPayload,
@@ -60,6 +68,7 @@ pub enum WorkerEvent {
 pub struct BackgroundWorker {
     cmd_tx: Sender<WorkerCommand>,
     evt_rx: Receiver<WorkerEvent>,
+    ocr_engine_name: &'static str,
     join_handle: Option<JoinHandle<()>>,
 }
 
@@ -69,11 +78,13 @@ impl BackgroundWorker {
         let (cmd_tx, cmd_rx) = unbounded::<WorkerCommand>();
         let (evt_tx, evt_rx) = unbounded::<WorkerEvent>();
 
+        let ocr_engine: Box<dyn OcrEngine> = default_platform_ocr_engine();
+        let ocr_engine_name = ocr_engine.display_name();
+
         let join_handle = thread::Builder::new()
             .name("snap-grid-worker".to_owned())
             .spawn(move || {
                 let capturer = XcapCapturer::new();
-                let ocr_engine: Box<dyn OcrEngine> = Box::new(StubOcrEngine::new());
                 info!(
                     ocr_engine = ocr_engine.id(),
                     "Background worker thread started"
@@ -96,22 +107,22 @@ impl BackgroundWorker {
                         },
                         WorkerCommand::CopyImage(region) => match clipboard::copy_image(&region) {
                             Ok(()) => WorkerEvent::ClipboardCopied(format!(
-                                "Copied {}x{} image to clipboard",
+                                "已复制 {}×{} 图像到剪贴板",
                                 region.width, region.height
                             )),
                             Err(err) => WorkerEvent::Error(err.to_string()),
                         },
                         WorkerCommand::CopyText(text) => match clipboard::copy_text(&text) {
                             Ok(()) => WorkerEvent::ClipboardCopied(format!(
-                                "Copied {} chars to clipboard",
-                                text.len()
+                                "已复制 {} 个字符到剪贴板",
+                                text.chars().count()
                             )),
                             Err(err) => WorkerEvent::Error(err.to_string()),
                         },
                         WorkerCommand::CopyHtml { html, alt_text } => {
                             match clipboard::copy_html(&html, &alt_text) {
                                 Ok(()) => WorkerEvent::ClipboardCopied(
-                                    "Copied HTML + fallback text to clipboard".to_owned(),
+                                    "已复制 HTML（含纯文本回退）到剪贴板".to_owned(),
                                 ),
                                 Err(err) => WorkerEvent::Error(err.to_string()),
                             }
@@ -120,9 +131,18 @@ impl BackgroundWorker {
                             Ok(()) => WorkerEvent::PngSaved(path),
                             Err(err) => WorkerEvent::Error(err.to_string()),
                         },
+                        WorkerCommand::SaveXlsx { table, path } => {
+                            match export_table_xlsx_file(&table, &path) {
+                                Ok(()) => WorkerEvent::XlsxSaved(path),
+                                Err(err) => WorkerEvent::Error(err.to_string()),
+                            }
+                        }
                         WorkerCommand::RunOcr { image, options } => {
                             match ocr_engine.recognize(&image, &options) {
-                                Ok(doc) => WorkerEvent::OcrCompleted(doc),
+                                Ok(document) => WorkerEvent::OcrCompleted {
+                                    engine_name: ocr_engine.display_name(),
+                                    document,
+                                },
                                 Err(err) => WorkerEvent::Error(err.to_string()),
                             }
                         }
@@ -153,8 +173,13 @@ impl BackgroundWorker {
         Self {
             cmd_tx,
             evt_rx,
+            ocr_engine_name,
             join_handle: Some(join_handle),
         }
+    }
+
+    pub fn ocr_engine_name(&self) -> &'static str {
+        self.ocr_engine_name
     }
 
     pub fn send(&self, cmd: WorkerCommand) {

@@ -372,27 +372,36 @@ fn blend_premul_pixel(dst: &mut [u8], color: ColorRgba, alpha: f32) {
     dst[3] = (sa + dst[3] as f32 * inv).round().clamp(0.0, 255.0) as u8;
 }
 
-/// Discovers and caches a standard system sans-serif TTF font for headless/CLI rasterization.
+/// Discovers and caches a CJK-capable system sans-serif TTF/TTC font for text rasterization.
 fn system_fallback_font() -> Option<&'static FontVec> {
     static FONT: OnceLock<Option<FontVec>> = OnceLock::new();
     FONT.get_or_init(|| {
         let candidates: &[&str] = &[
-            // Windows
+            // Windows (CJK-capable first so Chinese & English both render crisply)
+            r"C:\Windows\Fonts\msyh.ttc",
+            r"C:\Windows\Fonts\msyh.ttf",
+            r"C:\Windows\Fonts\simhei.ttf",
+            r"C:\Windows\Fonts\Deng.ttf",
+            r"C:\Windows\Fonts\simsun.ttc",
             r"C:\Windows\Fonts\segoeui.ttf",
             r"C:\Windows\Fonts\arial.ttf",
-            r"C:\Windows\Fonts\msyh.ttf",
-            // Linux
+            // Linux (Noto CJK / WenQuanYi first, then DejaVu/Liberation)
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/noto/NotoSansSC-Regular.otf",
+            "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+            "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
             "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
             "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
-            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
             // macOS
+            "/System/Library/Fonts/PingFang.ttc",
+            "/System/Library/Fonts/STHeiti Medium.ttc",
             "/System/Library/Fonts/Supplemental/Arial.ttf",
             "/System/Library/Fonts/SFNS.ttf",
         ];
         for path in candidates {
             if let Ok(bytes) = std::fs::read(path)
-                && let Ok(font) = FontVec::try_from_vec(bytes)
+                && let Ok(font) = FontVec::try_from_vec_and_index(bytes, 0)
             {
                 return Some(font);
             }

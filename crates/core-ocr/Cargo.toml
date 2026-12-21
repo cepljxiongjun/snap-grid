@@ -9,8 +9,20 @@ description = "Unified OCR, table recognition, and formula recognition trait abs
 
 [dependencies]
 core-models.workspace = true
+image.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+tracing.workspace = true
+windows = { version = "0.62", features = [
+    "Foundation_Collections",
+    "Globalization",
+    "Graphics_Imaging",
+    "Media_Ocr",
+    "Storage_Streams",
+    "Win32_System_WinRT",
+] }
 
 [lints]
 workspace = true

@@ -174,8 +174,16 @@ impl PinManager {
                             .fixed_pos(full_rect.min + Vec2::new(6.0, 6.0))
                             .order(egui::Order::Foreground)
                             .show(&vp_ctx, |ui| {
+                                let mut visuals = egui::Visuals::dark();
+                                visuals.override_text_color =
+                                    Some(Color32::from_rgb(248, 250, 252));
+                                visuals.widgets.inactive.bg_fill = Color32::from_rgb(30, 41, 59);
+                                visuals.widgets.inactive.weak_bg_fill =
+                                    Color32::from_rgb(30, 41, 59);
+                                ui.style_mut().visuals = visuals;
                                 Frame::NONE
-                                    .fill(Color32::from_rgba_unmultiplied(15, 23, 42, 225))
+                                    .fill(Color32::from_rgba_unmultiplied(15, 23, 42, 240))
+                                    .stroke(Stroke::new(1.0, Color32::from_rgb(99, 102, 241)))
                                     .corner_radius(CornerRadius::same(5))
                                     .inner_margin(Margin::symmetric(6, 4))
                                     .show(ui, |ui| {
@@ -194,24 +202,24 @@ impl PinManager {
                                                         format!("{:.0}%", v * 100.0)
                                                     }),
                                             )
-                                            .on_hover_text("Opacity (or Ctrl + Scroll)");
-                                            if ui.small_button("Copy").clicked() {
+                                            .on_hover_text("透明度（也可 Ctrl + 滚轮调节）");
+                                            if ui.small_button("复制").clicked() {
                                                 actions.push(PinAction::CopyImage(
                                                     pin.image.clone(),
                                                 ));
                                             }
-                                            if ui.small_button("Save").clicked() {
+                                            if ui.small_button("保存").clicked() {
                                                 actions.push(PinAction::SavePng(
                                                     pin.image.clone(),
                                                 ));
                                             }
-                                            if ui.small_button("OCR").clicked() {
+                                            if ui.small_button("识别").clicked() {
                                                 actions.push(PinAction::RunOcr {
                                                     image: pin.image.clone(),
                                                     mode: OcrMode::Auto,
                                                 });
                                             }
-                                            if ui.small_button("✕").clicked() {
+                                            if ui.small_button("关闭").clicked() {
                                                 pin.open = false;
                                             }
                                         });

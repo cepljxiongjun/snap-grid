@@ -5,16 +5,44 @@ use core_annotate::{
     AnnotationCommand, AnnotationItem, AnnotationKind, AnnotationStack, StrokeStyle,
 };
 use core_export::{ExportFormat, ExportPayload};
-use core_models::{ImageRegion, MonitorDescriptor, RecognizedDocument, RectI32};
+use core_models::{
+    FormulaDisplayMode, ImageRegion, MonitorDescriptor, RecognizedDocument, RectI32,
+};
 use core_ocr::{OcrMode, OcrOptions};
 use egui::{ColorImage, TextureHandle, TextureOptions, Vec2};
 use tracing::info;
 
+use crate::fonts;
 use crate::hotkey::{HotkeyAction, HotkeyManager, create_platform_hotkeys};
 use crate::overlay::{OverlayOutcome, OverlaySession};
 use crate::pin::{PinAction, PinManager};
 use crate::tray::{TrayAction, TrayHost, create_platform_tray};
 use crate::worker::{BackgroundWorker, WorkerCommand, WorkerEvent};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OcrLangPreset {
+    ZhAndEn,
+    ZhOnly,
+    EnOnly,
+}
+
+impl OcrLangPreset {
+    fn label(self) -> &'static str {
+        match self {
+            Self::ZhAndEn => "简体中文 + 英文",
+            Self::ZhOnly => "仅简体中文 (zh-Hans)",
+            Self::EnOnly => "仅英文 (en-US)",
+        }
+    }
+
+    fn tags(self) -> Vec<String> {
+        match self {
+            Self::ZhAndEn => vec!["zh-Hans".to_owned(), "en-US".to_owned()],
+            Self::ZhOnly => vec!["zh-Hans".to_owned()],
+            Self::EnOnly => vec!["en-US".to_owned()],
+        }
+    }
+}
 
 /// Main `eframe` application state for `snap-grid`.
 pub struct SnapGridApp {
@@ -27,23 +55,29 @@ pub struct SnapGridApp {
     last_document: Option<RecognizedDocument>,
     last_export_format: Option<ExportFormat>,
     last_export_preview: String,
+    ocr_lang_preset: OcrLangPreset,
     annotations: AnnotationStack,
     overlay_session: OverlaySession,
     pin_manager: PinManager,
+    cjk_font_loaded: bool,
     status_line: String,
 }
 
 impl SnapGridApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        let cjk_font_loaded = fonts::install_cjk_system_fonts(&cc.egui_ctx).is_some();
+
         let worker = BackgroundWorker::spawn(cc.egui_ctx.clone());
         let tray = create_platform_tray(cc.egui_ctx.clone());
         let hotkeys = create_platform_hotkeys(cc.egui_ctx.clone());
 
-        // Automatically query connected displays on startup.
+        // 启动时自动枚举显示器列表。
         worker.send(WorkerCommand::ListMonitors);
 
         let status_line = format!(
-            "Ready | Tray: {} | Hotkeys: {}",
+            "就绪 | OCR: {} | 托盘: {} | 热键: {}",
+            worker.ocr_engine_name(),
             tray.backend_name(),
             hotkeys.backend_name()
         );
@@ -58,9 +92,11 @@ impl SnapGridApp {
             last_document: None,
             last_export_format: None,
             last_export_preview: String::new(),
+            ocr_lang_preset: OcrLangPreset::ZhAndEn,
             annotations: AnnotationStack::new(),
             overlay_session: OverlaySession::new(),
             pin_manager: PinManager::new(),
+            cjk_font_loaded,
             status_line,
         }
     }
@@ -78,19 +114,19 @@ impl SnapGridApp {
         self.last_capture = Some(region);
     }
 
-    fn default_png_save_path() -> PathBuf {
+    fn default_save_path(subdir_preferred: &str, ext: &str) -> PathBuf {
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let filename = format!("snap-grid-{ts}.png");
+        let filename = format!("snap-grid-{ts}.{ext}");
         let base_dir = std::env::var_os("USERPROFILE")
             .or_else(|| std::env::var_os("HOME"))
             .map(PathBuf::from)
             .map(|home| {
-                let pictures = home.join("Pictures");
-                if pictures.is_dir() {
-                    pictures
+                let preferred = home.join(subdir_preferred);
+                if preferred.is_dir() {
+                    preferred
                 } else {
                     let desktop = home.join("Desktop");
                     if desktop.is_dir() { desktop } else { home }
@@ -104,51 +140,67 @@ impl SnapGridApp {
         while let Some(event) = self.worker.try_recv() {
             match event {
                 WorkerEvent::MonitorsListed(monitors) => {
-                    self.status_line = format!("Detected {} monitor(s)", monitors.len());
+                    self.status_line = format!("检测到 {} 台显示器", monitors.len());
                     self.monitors = monitors;
                 }
                 WorkerEvent::Captured(region) => {
                     self.status_line = format!(
-                        "Captured {}×{} (scale {:.2}x)",
+                        "已捕获 {}×{} 像素（缩放 {:.2}x）",
                         region.width, region.height, region.scale_factor
                     );
                     self.set_last_capture(ctx, region);
                 }
                 WorkerEvent::OverlaySnapshotReady(snapshot) => {
                     let count = snapshot.captures.len();
-                    self.overlay_session.open_with_snapshot(snapshot);
+                    self.overlay_session.open_with_snapshot(ctx, snapshot);
                     self.status_line = format!(
-                        "Froze {count} monitor(s) for selection — drag to capture, Esc to cancel"
+                        "已冻结 {count} 台显示器 — 拖拽鼠标框选，支持标注、贴图与识别，Esc 取消"
                     );
                 }
                 WorkerEvent::ClipboardCopied(msg) => {
                     self.status_line = msg;
                 }
                 WorkerEvent::PngSaved(path) => {
-                    self.status_line = format!("Saved PNG to {}", path.display());
+                    self.status_line = format!("PNG 已保存至 {}", path.display());
                 }
-                WorkerEvent::OcrCompleted(doc) => {
-                    self.status_line = "OCR completed (StubOcrEngine)".to_owned();
-                    self.last_document = Some(doc);
+                WorkerEvent::XlsxSaved(path) => {
+                    self.status_line = format!("Excel (.xlsx) 已保存至 {}", path.display());
+                }
+                WorkerEvent::OcrCompleted {
+                    engine_name,
+                    document,
+                } => {
+                    let default_fmt = match &document {
+                        RecognizedDocument::Formula(_) => ExportFormat::Latex,
+                        _ => ExportFormat::Markdown,
+                    };
+                    self.worker.send(WorkerCommand::ExportDocument {
+                        document: document.clone(),
+                        format: default_fmt,
+                    });
+                    self.last_document = Some(document);
+                    self.status_line = format!("识别完成（{engine_name}），可在右侧二次校对");
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
                 WorkerEvent::ExportCompleted { format, payload } => {
                     self.last_export_format = Some(format);
                     self.last_export_preview = match payload {
                         ExportPayload::Text(text) => text,
                         ExportPayload::Binary(bytes) => {
-                            format!("[{format:?} binary payload: {} bytes]", bytes.len())
+                            format!("[{format:?} 二进制数据：{} 字节]", bytes.len())
                         }
                     };
-                    self.status_line = format!("Exported document as {format:?}");
+                    self.status_line = format!("已生成 {format:?} 导出预览");
                 }
                 WorkerEvent::Error(err) => {
-                    self.status_line = format!("Error: {err}");
+                    self.status_line = format!("错误：{err}");
                 }
             }
         }
 
         while let Ok(action) = self.tray.receiver().try_recv() {
-            info!(?action, "Received tray action");
+            info!(?action, "收到系统托盘动作");
             match action {
                 TrayAction::StartRegionCapture => {
                     self.worker.send(WorkerCommand::CaptureAllForOverlay);
@@ -156,10 +208,10 @@ impl SnapGridApp {
                 TrayAction::ToggleMainWindow => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                    self.status_line = "Restored SnapGrid main window from tray".to_owned();
+                    self.status_line = "已从系统托盘恢复主窗口".to_owned();
                 }
                 TrayAction::OpenSettings => {
-                    self.status_line = "Tray requested OpenSettings".to_owned();
+                    self.status_line = "打开设置（预留入口）".to_owned();
                 }
                 TrayAction::Quit => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -168,7 +220,7 @@ impl SnapGridApp {
         }
 
         while let Ok(action) = self.hotkeys.receiver().try_recv() {
-            info!(?action, "Received global hotkey action");
+            info!(?action, "收到全局快捷键动作");
             match action {
                 HotkeyAction::CaptureRegion => {
                     self.worker.send(WorkerCommand::CaptureAllForOverlay);
@@ -178,9 +230,9 @@ impl SnapGridApp {
                 HotkeyAction::ToggleLastPin => {
                     if let Some(region) = self.last_capture.clone() {
                         let id = self.pin_manager.add_pin(region);
-                        self.status_line = format!("Pinned screenshot #{id}");
+                        self.status_line = format!("已置顶贴图 #{id}");
                     } else {
-                        self.status_line = "Capture a region before pinning".to_owned();
+                        self.status_line = "请先截取区域后再贴图".to_owned();
                     }
                 }
             }
@@ -191,7 +243,7 @@ impl SnapGridApp {
         match outcome {
             OverlayOutcome::None => {}
             OverlayOutcome::Cancelled => {
-                self.status_line = "Capture cancelled".to_owned();
+                self.status_line = "已取消截屏".to_owned();
             }
             OverlayOutcome::Copy(region) => {
                 self.worker.send(WorkerCommand::CopyImage(region.clone()));
@@ -200,12 +252,11 @@ impl SnapGridApp {
             OverlayOutcome::Pin(region) => {
                 let id = self.pin_manager.add_pin(region.clone());
                 self.set_last_capture(ctx, region);
-                self.status_line = format!(
-                    "Pinned region #{id} (Scroll: zoom, Ctrl+Scroll: opacity, Drag: move)"
-                );
+                self.status_line =
+                    format!("已贴图 #{id}（滚轮缩放，Ctrl+滚轮调透明度，拖拽移动）");
             }
             OverlayOutcome::SavePng(region) => {
-                let path = Self::default_png_save_path();
+                let path = Self::default_save_path("Pictures", "png");
                 self.worker.send(WorkerCommand::SavePng {
                     image: region.clone(),
                     path,
@@ -218,10 +269,11 @@ impl SnapGridApp {
                     image,
                     options: OcrOptions {
                         mode,
+                        languages: self.ocr_lang_preset.tags(),
                         ..OcrOptions::default()
                     },
                 });
-                self.status_line = format!("Queued {mode:?} OCR on cropped selection...");
+                self.status_line = format!("正在后台执行 {}...", ocr_mode_label(mode));
             }
         }
     }
@@ -233,7 +285,7 @@ impl SnapGridApp {
                     self.worker.send(WorkerCommand::CopyImage(region));
                 }
                 PinAction::SavePng(region) => {
-                    let path = Self::default_png_save_path();
+                    let path = Self::default_save_path("Pictures", "png");
                     self.worker.send(WorkerCommand::SavePng {
                         image: region,
                         path,
@@ -244,10 +296,11 @@ impl SnapGridApp {
                         image,
                         options: OcrOptions {
                             mode,
+                            languages: self.ocr_lang_preset.tags(),
                             ..OcrOptions::default()
                         },
                     });
-                    self.status_line = format!("Queued {mode:?} OCR from pinned window...");
+                    self.status_line = format!("正在识别贴图内容（{}）...", ocr_mode_label(mode));
                 }
             }
         }
@@ -260,10 +313,11 @@ impl SnapGridApp {
         });
         let options = OcrOptions {
             mode,
+            languages: self.ocr_lang_preset.tags(),
             ..OcrOptions::default()
         };
         self.worker.send(WorkerCommand::RunOcr { image, options });
-        self.status_line = format!("Queued OCR task ({mode:?}) on background worker...");
+        self.status_line = format!("已提交后台 {} 任务...", ocr_mode_label(mode));
     }
 
     fn trigger_export(&mut self, format: ExportFormat) {
@@ -273,12 +327,34 @@ impl SnapGridApp {
                 format,
             });
         } else {
-            self.status_line = "Run OCR first before exporting".to_owned();
+            self.status_line = "请先执行文字 / 表格 / 公式识别后再导出".to_owned();
         }
     }
 }
 
+fn ocr_mode_label(mode: OcrMode) -> &'static str {
+    match mode {
+        OcrMode::Auto => "智能识别",
+        OcrMode::Text => "文字识别",
+        OcrMode::Table => "表格识别",
+        OcrMode::Formula => "公式识别",
+    }
+}
+
+fn hotkey_action_label(action: HotkeyAction) -> &'static str {
+    match action {
+        HotkeyAction::CaptureRegion => "冻结截屏",
+        HotkeyAction::CaptureTableOcr => "表格识别",
+        HotkeyAction::CaptureFormulaOcr => "公式识别",
+        HotkeyAction::ToggleLastPin => "置顶贴图",
+    }
+}
+
 impl eframe::App for SnapGridApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        [0.06, 0.09, 0.16, 1.0]
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.drain_events(&ctx);
@@ -287,43 +363,43 @@ impl eframe::App for SnapGridApp {
             ui.horizontal_wrapped(|ui| {
                 ui.heading("SnapGrid");
                 ui.separator();
-                if ui.button("Freeze & Capture").clicked() {
+                if ui.button("冻结截屏").clicked() {
                     self.worker.send(WorkerCommand::CaptureAllForOverlay);
-                    self.status_line = "Capturing all monitors for frozen overlay...".to_owned();
+                    self.status_line = "正在抓取全部显示器以进入冻结选区模式...".to_owned();
                 }
-                if ui.button("Demo Overlay").clicked() {
-                    self.overlay_session.open_synthetic_demo();
-                    self.status_line = "Opened demo frozen overlay canvas".to_owned();
+                if ui.button("演示遮罩").clicked() {
+                    self.overlay_session.open_synthetic_demo(&ctx);
+                    self.status_line = "已打开离线演示画布（可测试框选、放大镜与矢量标注）".to_owned();
                 }
-                if ui.button("List Monitors").clicked() {
+                if ui.button("刷新显示器").clicked() {
                     self.worker.send(WorkerCommand::ListMonitors);
                 }
-                if ui.button("Capture Primary").clicked() {
+                if ui.button("截取主屏").clicked() {
                     self.worker.send(WorkerCommand::CapturePrimary);
                 }
                 ui.separator();
                 let has_capture = self.last_capture.is_some();
                 if ui
-                    .add_enabled(has_capture, egui::Button::new("Copy Image"))
+                    .add_enabled(has_capture, egui::Button::new("复制图片"))
                     .clicked()
                     && let Some(region) = self.last_capture.clone()
                 {
                     self.worker.send(WorkerCommand::CopyImage(region));
                 }
                 if ui
-                    .add_enabled(has_capture, egui::Button::new("Pin Capture"))
+                    .add_enabled(has_capture, egui::Button::new("贴图置顶"))
                     .clicked()
                     && let Some(region) = self.last_capture.clone()
                 {
                     let id = self.pin_manager.add_pin(region);
-                    self.status_line = format!("Pinned screenshot #{id}");
+                    self.status_line = format!("已置顶贴图 #{id}");
                 }
                 if ui
-                    .add_enabled(has_capture, egui::Button::new("Save PNG"))
+                    .add_enabled(has_capture, egui::Button::new("保存 PNG"))
                     .clicked()
                     && let Some(region) = self.last_capture.clone()
                 {
-                    let path = Self::default_png_save_path();
+                    let path = Self::default_save_path("Pictures", "png");
                     self.worker.send(WorkerCommand::SavePng {
                         image: region,
                         path,
@@ -331,7 +407,7 @@ impl eframe::App for SnapGridApp {
                 }
                 if self.pin_manager.count() > 0
                     && ui
-                        .button(format!("Close Pins ({})", self.pin_manager.count()))
+                        .button(format!("关闭全部贴图 ({})", self.pin_manager.count()))
                         .clicked()
                 {
                     self.pin_manager.close_all();
@@ -340,24 +416,20 @@ impl eframe::App for SnapGridApp {
         });
 
         egui::Panel::bottom("status_bar").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(format!("Status: {}", self.status_line));
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!("状态：{}", self.status_line));
                 ui.separator();
                 ui.label(format!(
-                    "Overlay: {} | Pins: {} | Tray: {} ({}) | Hotkeys: {} ({})",
-                    if self.overlay_session.is_active() {
-                        "active"
-                    } else {
-                        "idle"
-                    },
+                    "中文字体：{} | 贴图：{} | 托盘：{}({}) | 热键：{}({})",
+                    if self.cjk_font_loaded { "已加载" } else { "默认" },
                     self.pin_manager.count(),
                     self.tray.backend_name(),
-                    if self.tray.is_active() { "on" } else { "off" },
+                    if self.tray.is_active() { "已启用" } else { "未启用" },
                     self.hotkeys.backend_name(),
                     if self.hotkeys.is_native_active() {
-                        "on"
+                        "已注册"
                     } else {
-                        "sim"
+                        "模拟"
                     }
                 ));
             });
@@ -365,13 +437,14 @@ impl eframe::App for SnapGridApp {
 
         egui::CentralPanel::default().show(ui, |ui| {
             ui.columns(2, |columns| {
+                // 左侧栏：截图预览 + 多显示器信息 + 全局快捷键/标注状态
                 columns[0].group(|ui| {
-                    ui.strong("Latest Captured Region");
+                    ui.strong("最新截图预览");
                     if let (Some(region), Some(tex)) =
                         (&self.last_capture, &self.last_capture_texture)
                     {
                         ui.label(format!(
-                            "{} × {} px | DPI {:.2}x",
+                            "尺寸：{} × {} px | DPI 缩放：{:.2}x",
                             region.width, region.height, region.scale_factor
                         ));
                         let max_w = ui.available_width().max(120.0);
@@ -385,23 +458,21 @@ impl eframe::App for SnapGridApp {
                         }
                         ui.image((tex.id(), Vec2::new(draw_w, draw_h)));
                     } else {
-                        ui.label(
-                            "No capture yet. Click 'Freeze & Capture' or 'Demo Overlay' to select a region.",
-                        );
+                        ui.label("暂无截图。点击顶部「冻结截屏」或「演示遮罩」，也可按 Ctrl+Shift+A 开始框选。");
                     }
                 });
 
                 columns[0].add_space(8.0);
 
                 columns[0].group(|ui| {
-                    ui.strong("Detected Monitors (Multi-Monitor / HiDPI)");
+                    ui.strong("已检测显示器（多屏 / HiDPI）");
                     if self.monitors.is_empty() {
-                        ui.label("No monitors listed yet. Click 'List Monitors'.");
+                        ui.label("尚未获取显示器列表，点击「刷新显示器」查询。");
                     } else {
                         for m in &self.monitors {
                             let (lw, lh) = m.logical_size();
                             ui.label(format!(
-                                "#{} {} — {}×{} px ({:.0}×{:.0} pt @ {},{}, {:.0}% DPI{})",
+                                "#{} {} — {}×{} px（逻辑 {:.0}×{:.0} @ {},{}, {:.0}%{}）",
                                 m.id,
                                 m.name,
                                 m.bounds.width,
@@ -411,7 +482,7 @@ impl eframe::App for SnapGridApp {
                                 m.bounds.x,
                                 m.bounds.y,
                                 m.safe_scale_factor() * 100.0,
-                                if m.is_primary { ", primary" } else { "" }
+                                if m.is_primary { "，主屏" } else { "" }
                             ));
                         }
                     }
@@ -420,15 +491,15 @@ impl eframe::App for SnapGridApp {
                 columns[0].add_space(8.0);
 
                 columns[0].group(|ui| {
-                    ui.strong("Vector Annotation Stack & Shortcuts");
+                    ui.strong("全局快捷键与标注栈自检");
                     ui.label(format!(
-                        "Items: {} | Undo: {} | Redo: {}",
+                        "标注项：{} | 可撤销：{} | 可重做：{}",
                         self.annotations.items().len(),
                         self.annotations.undo_len(),
                         self.annotations.redo_len()
                     ));
-                    ui.horizontal(|ui| {
-                        if ui.button("Add Rect").clicked() {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("添加示例矩形").clicked() {
                             let id = self.annotations.allocate_id();
                             self.annotations.execute(AnnotationCommand::Add(
                                 AnnotationItem::new(
@@ -441,39 +512,160 @@ impl eframe::App for SnapGridApp {
                             ));
                         }
                         if ui
-                            .add_enabled(self.annotations.can_undo(), egui::Button::new("Undo"))
+                            .add_enabled(self.annotations.can_undo(), egui::Button::new("撤销"))
                             .clicked()
                         {
                             self.annotations.undo();
                         }
                         if ui
-                            .add_enabled(self.annotations.can_redo(), egui::Button::new("Redo"))
+                            .add_enabled(self.annotations.can_redo(), egui::Button::new("重做"))
                             .clicked()
                         {
                             self.annotations.redo();
                         }
-                        if ui.button("Sim Hotkey").clicked() {
+                        if ui.button("模拟热键截屏").clicked() {
                             self.hotkeys.simulate(HotkeyAction::CaptureRegion);
                         }
-                        if ui.button("Sim Tray").clicked() {
+                        if ui.button("模拟托盘截屏").clicked() {
                             self.tray.trigger_for_test(TrayAction::StartRegionCapture);
                         }
                     });
                     for binding in self.hotkeys.bindings() {
-                        ui.small(format!("{:?}: {}", binding.action, binding.shortcut));
+                        ui.small(format!(
+                            "{}：{}",
+                            hotkey_action_label(binding.action),
+                            binding.shortcut
+                        ));
                     }
                 });
 
+                // 右侧栏：OCR 识别 + 表格/公式二次校对编辑器 + 多格式导出
                 columns[1].group(|ui| {
-                    ui.strong("OCR & Export Pipeline + Clipboard");
+                    ui.strong(format!("OCR 识别与二次校对（{}）", self.worker.ocr_engine_name()));
                     ui.horizontal_wrapped(|ui| {
-                        if ui.button("Stub Table OCR").clicked() {
+                        ui.label("识别语言：");
+                        for preset in [
+                            OcrLangPreset::ZhAndEn,
+                            OcrLangPreset::ZhOnly,
+                            OcrLangPreset::EnOnly,
+                        ] {
+                            ui.selectable_value(&mut self.ocr_lang_preset, preset, preset.label());
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("文字识别").clicked() {
+                            self.trigger_ocr(OcrMode::Text);
+                        }
+                        if ui.button("表格识别").clicked() {
                             self.trigger_ocr(OcrMode::Table);
                         }
-                        if ui.button("Stub Formula OCR").clicked() {
+                        if ui.button("公式识别").clicked() {
                             self.trigger_ocr(OcrMode::Formula);
                         }
                     });
+
+                    ui.separator();
+
+                    // 二次校对编辑区（支持直接修改表格单元格 / LaTeX 公式 / 纯文本）
+                    let mut save_xlsx_table = None;
+                    match self.last_document.as_mut() {
+                        Some(RecognizedDocument::Table(table)) => {
+                            ui.horizontal(|ui| {
+                                ui.strong(format!("可编辑表格（{} 行 × {} 列）", table.rows, table.cols));
+                                if ui.small_button("+ 加行").clicked() {
+                                    table.add_row();
+                                }
+                                if ui.small_button("+ 加列").clicked() {
+                                    table.add_col();
+                                }
+                                if ui.small_button("保存 .xlsx").clicked() {
+                                    save_xlsx_table = Some(table.clone());
+                                }
+                            });
+                            egui::ScrollArea::both()
+                                .id_salt("table_proofread_scroll")
+                                .max_height(190.0)
+                                .show(ui, |ui| {
+                                    egui::Grid::new("table_proofread_grid")
+                                        .striped(true)
+                                        .spacing([4.0, 4.0])
+                                        .show(ui, |ui| {
+                                            for r in 0..table.rows {
+                                                for c in 0..table.cols {
+                                                    let cell_text = table.cell_text_mut(r, c);
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(cell_text)
+                                                            .desired_width(110.0),
+                                                    );
+                                                }
+                                                ui.end_row();
+                                            }
+                                        });
+                                });
+                        }
+                        Some(RecognizedDocument::Formula(formula)) => {
+                            ui.horizontal(|ui| {
+                                ui.strong("公式 LaTeX 校对");
+                                if ui
+                                    .selectable_label(
+                                        formula.display_mode == FormulaDisplayMode::Block,
+                                        "块级 ($$)",
+                                    )
+                                    .clicked()
+                                {
+                                    formula.display_mode = FormulaDisplayMode::Block;
+                                    formula.mathml = None;
+                                }
+                                if ui
+                                    .selectable_label(
+                                        formula.display_mode == FormulaDisplayMode::Inline,
+                                        "行内 ($)",
+                                    )
+                                    .clicked()
+                                {
+                                    formula.display_mode = FormulaDisplayMode::Inline;
+                                    formula.mathml = None;
+                                }
+                            });
+                            let resp = ui.add(
+                                egui::TextEdit::multiline(&mut formula.latex)
+                                    .desired_rows(4)
+                                    .desired_width(f32::INFINITY)
+                                    .code_editor(),
+                            );
+                            if resp.changed() {
+                                formula.mathml = None;
+                                formula.typst = None;
+                            }
+                        }
+                        Some(RecognizedDocument::PlainText(text)) => {
+                            ui.strong("识别文本校对");
+                            egui::ScrollArea::vertical()
+                                .id_salt("text_proofread_scroll")
+                                .max_height(150.0)
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::TextEdit::multiline(text)
+                                            .desired_rows(6)
+                                            .desired_width(f32::INFINITY),
+                                    );
+                                });
+                        }
+                        Some(RecognizedDocument::Mixed(blocks)) => {
+                            ui.label(format!("混合文档：包含 {} 个识别块", blocks.len()));
+                        }
+                        None => {
+                            ui.label("尚无识别结果。请先点击上方「文字识别 / 表格识别 / 公式识别」，或在截屏浮动栏直接识别。");
+                        }
+                    }
+
+                    if let Some(table) = save_xlsx_table {
+                        let path = Self::default_save_path("Documents", "xlsx");
+                        self.worker.send(WorkerCommand::SaveXlsx { table, path });
+                    }
+
+                    ui.separator();
+                    ui.strong("多格式导出与剪贴板");
                     ui.horizontal_wrapped(|ui| {
                         if ui.button("Markdown").clicked() {
                             self.trigger_export(ExportFormat::Markdown);
@@ -481,13 +673,13 @@ impl eframe::App for SnapGridApp {
                         if ui.button("HTML").clicked() {
                             self.trigger_export(ExportFormat::Html);
                         }
-                        if ui.button("XLSX").clicked() {
+                        if ui.button("XLSX 预览").clicked() {
                             self.trigger_export(ExportFormat::Xlsx);
                         }
                         if ui.button("LaTeX").clicked() {
                             self.trigger_export(ExportFormat::Latex);
                         }
-                        if ui.button("MathML").clicked() {
+                        if ui.button("MathML (Word)").clicked() {
                             self.trigger_export(ExportFormat::MathMl);
                         }
                         if ui.button("Typst").clicked() {
@@ -495,7 +687,7 @@ impl eframe::App for SnapGridApp {
                         }
                         let has_text = !self.last_export_preview.is_empty();
                         if ui
-                            .add_enabled(has_text, egui::Button::new("Copy Output"))
+                            .add_enabled(has_text, egui::Button::new("复制导出结果"))
                             .clicked()
                         {
                             if self.last_export_format == Some(ExportFormat::Html) {
@@ -510,9 +702,11 @@ impl eframe::App for SnapGridApp {
                         }
                     });
                     ui.separator();
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        ui.monospace(&self.last_export_preview);
-                    });
+                    egui::ScrollArea::vertical()
+                        .id_salt("export_preview_scroll")
+                        .show(ui, |ui| {
+                            ui.monospace(&self.last_export_preview);
+                        });
                 });
             });
         });

@@ -2,6 +2,7 @@
 
 mod app;
 mod clipboard;
+mod fonts;
 mod hotkey;
 mod overlay;
 mod pin;
@@ -21,9 +22,9 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default()
-            .with_title("SnapGrid — Pure Rust Screenshot & OCR Workspace")
-            .with_inner_size([1020.0, 680.0])
-            .with_min_inner_size([680.0, 460.0]),
+            .with_title("SnapGrid — 纯 Rust 跨平台截图与结构化 OCR")
+            .with_inner_size([1080.0, 720.0])
+            .with_min_inner_size([720.0, 480.0]),
         ..Default::default()
     };
 

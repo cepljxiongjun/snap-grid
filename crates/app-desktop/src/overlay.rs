@@ -303,22 +303,23 @@ impl OverlaySession {
         Self::default()
     }
 
-    pub fn is_active(&self) -> bool {
-        self.active
-    }
-
-    /// Starts a new frozen multi-monitor overlay session from a [`DesktopSnapshot`].
-    pub fn open_with_snapshot(&mut self, snapshot: DesktopSnapshot) {
+    /// Starts a new frozen multi-monitor overlay session from a [`DesktopSnapshot`],
+    /// pre-uploading GPU textures BEFORE opening the overlay viewport to prevent Windows flicker.
+    pub fn open_with_snapshot(&mut self, ctx: &Context, snapshot: DesktopSnapshot) {
         self.overlays = snapshot
             .captures
             .into_iter()
-            .map(MonitorOverlay::from_capture)
+            .map(|cap| {
+                let mut ov = MonitorOverlay::from_capture(cap);
+                let _ = ov.ensure_texture(ctx);
+                ov
+            })
             .collect();
         self.active = !self.overlays.is_empty();
     }
 
     /// Starts a synthetic demo overlay session when no live monitor snapshot is available.
-    pub fn open_synthetic_demo(&mut self) {
+    pub fn open_synthetic_demo(&mut self, ctx: &Context) {
         let w = 960u32;
         let h = 540u32;
         let mut rgba = Vec::with_capacity((w * h * 4) as usize);
@@ -335,15 +336,14 @@ impl OverlaySession {
             .expect("valid synthetic overlay buffer");
         let monitor = MonitorDescriptor {
             id: 0,
-            name: "Demo Canvas".to_owned(),
+            name: "演示画布".to_owned(),
             bounds: RectI32::new(80, 80, w, h),
             scale_factor: 1.0,
             is_primary: true,
         };
-        self.overlays = vec![MonitorOverlay::from_capture(MonitorCapture {
-            monitor,
-            image,
-        })];
+        let mut ov = MonitorOverlay::from_capture(MonitorCapture { monitor, image });
+        let _ = ov.ensure_texture(ctx);
+        self.overlays = vec![ov];
         self.active = true;
     }
 
@@ -352,7 +352,7 @@ impl OverlaySession {
         self.overlays.clear();
     }
 
-    /// Renders all per-monitor transparent borderless overlay viewports and returns any outcome.
+    /// Renders all per-monitor opaque borderless frozen overlay viewports and returns any outcome.
     pub fn show(&mut self, ctx: &Context) -> OverlayOutcome {
         if !self.active {
             return OverlayOutcome::None;
@@ -369,11 +369,17 @@ impl OverlaySession {
             let (logical_w, logical_h) = overlay.monitor.logical_size();
             let logical_origin = overlay.monitor.logical_origin();
 
+            // Opaque borderless always-on-top window (no transparent layered DWM surface and no
+            // exclusive fullscreen mode-switch) eliminates multi-flash artifacts on Windows DX12.
             let builder = ViewportBuilder::default()
-                .with_title(format!("SnapGrid Overlay — {}", overlay.monitor.name))
+                .with_title(format!("SnapGrid 截屏遮罩 — {}", overlay.monitor.name))
                 .with_decorations(false)
-                .with_transparent(true)
+                .with_transparent(false)
                 .with_always_on_top()
+                .with_resizable(false)
+                .with_minimize_button(false)
+                .with_maximize_button(false)
+                .with_taskbar(false)
                 .with_position([logical_origin.x, logical_origin.y])
                 .with_inner_size([logical_w.max(320.0), logical_h.max(200.0)]);
 
@@ -418,7 +424,9 @@ impl OverlaySession {
                     }
                 }
 
-                let frame = Frame::NONE.fill(Color32::TRANSPARENT).inner_margin(Margin::ZERO);
+                let frame = Frame::NONE
+                    .fill(Color32::from_rgb(15, 23, 42))
+                    .inner_margin(Margin::ZERO);
                 egui::CentralPanel::default().frame(frame).show(ui, |ui| {
                     let full_rect = ui.max_rect();
                     let tex_id = overlay.ensure_texture(&vp_ctx).id();
@@ -594,7 +602,7 @@ impl OverlaySession {
                             full_rect.center(),
                             Align2::CENTER_CENTER,
                             format!(
-                                "{} ({}×{}, {:.0}% DPI) — Drag to select • Esc to cancel",
+                                "{} ({}×{}, {:.0}% 缩放) — 拖拽鼠标框选区域 • Esc 取消",
                                 overlay.monitor.name,
                                 overlay.image.width,
                                 overlay.image.height,
@@ -846,18 +854,19 @@ fn show_pending_text_editor(ui: &mut egui::Ui, overlay: &mut MonitorOverlay) {
         .fixed_pos(origin)
         .order(egui::Order::Foreground)
         .show(ui.ctx(), |ui| {
+            apply_high_contrast_toolbar_visuals(ui);
             Frame::NONE
-                .fill(Color32::from_rgba_unmultiplied(15, 23, 42, 235))
-                .stroke(Stroke::new(1.0, Color32::from_rgb(56, 189, 248)))
+                .fill(Color32::from_rgba_unmultiplied(15, 23, 42, 245))
+                .stroke(Stroke::new(1.2, Color32::from_rgb(56, 189, 248)))
                 .corner_radius(CornerRadius::same(4))
-                .inner_margin(Margin::same(4))
+                .inner_margin(Margin::same(6))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         if let Some(pending) = overlay.pending_text.as_mut() {
                             let resp = ui.add(
                                 egui::TextEdit::singleline(&mut pending.buffer)
-                                    .hint_text("Type annotation...")
-                                    .desired_width(180.0),
+                                    .hint_text("输入标注文字...")
+                                    .desired_width(190.0),
                             );
                             if pending.just_opened {
                                 resp.request_focus();
@@ -867,10 +876,10 @@ fn show_pending_text_editor(ui: &mut egui::Ui, overlay: &mut MonitorOverlay) {
                                 commit = true;
                             }
                         }
-                        if ui.small_button("✓").clicked() {
+                        if ui.small_button("确定").clicked() {
                             commit = true;
                         }
-                        if ui.small_button("✕").clicked() {
+                        if ui.small_button("取消").clicked() {
                             cancel = true;
                         }
                     });
@@ -1270,6 +1279,22 @@ fn paint_magnifier_hud(
     );
 }
 
+fn apply_high_contrast_toolbar_visuals(ui: &mut egui::Ui) {
+    let mut visuals = egui::Visuals::dark();
+    visuals.override_text_color = Some(Color32::from_rgb(248, 250, 252));
+    visuals.widgets.inactive.bg_fill = Color32::from_rgb(30, 41, 59);
+    visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(30, 41, 59);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, Color32::from_rgb(248, 250, 252));
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(51, 65, 85);
+    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(51, 65, 85);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.5, Color32::WHITE);
+    visuals.widgets.active.bg_fill = Color32::from_rgb(2, 132, 199);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.5, Color32::WHITE);
+    visuals.selection.bg_fill = Color32::from_rgb(2, 132, 199);
+    visuals.selection.stroke = Stroke::new(1.0, Color32::WHITE);
+    ui.style_mut().visuals = visuals;
+}
+
 fn show_selection_toolbar(
     ui: &mut egui::Ui,
     overlay: &mut MonitorOverlay,
@@ -1277,8 +1302,8 @@ fn show_selection_toolbar(
     full_rect: Rect,
 ) -> OverlayOutcome {
     let mut outcome = OverlayOutcome::None;
-    let toolbar_w = 560.0;
-    let toolbar_h = 68.0;
+    let toolbar_w = 620.0;
+    let toolbar_h = 72.0;
 
     let mut pos = Pos2::new(sel.max.x - toolbar_w, sel.max.y + 8.0);
     if pos.y + toolbar_h > full_rect.max.y - 6.0 {
@@ -1292,23 +1317,24 @@ fn show_selection_toolbar(
         .fixed_pos(pos)
         .order(egui::Order::Foreground)
         .show(ui.ctx(), |ui| {
+            apply_high_contrast_toolbar_visuals(ui);
             Frame::NONE
-                .fill(Color32::from_rgba_unmultiplied(15, 23, 42, 240))
-                .stroke(Stroke::new(1.0, Color32::from_rgb(56, 189, 248)))
+                .fill(Color32::from_rgba_unmultiplied(15, 23, 42, 245))
+                .stroke(Stroke::new(1.2, Color32::from_rgb(56, 189, 248)))
                 .corner_radius(CornerRadius::same(6))
-                .inner_margin(Margin::symmetric(8, 6))
+                .inner_margin(Margin::symmetric(10, 7))
                 .show(ui, |ui| {
                     // Row 1: Vector annotation tools, palette, stroke size, undo/redo.
                     ui.horizontal(|ui| {
                         let tools = [
-                            (OverlayTool::Region, "Crop"),
-                            (OverlayTool::Select, "Move"),
-                            (OverlayTool::Rectangle, "Rect"),
-                            (OverlayTool::Ellipse, "Oval"),
-                            (OverlayTool::Arrow, "Arrow"),
-                            (OverlayTool::Freehand, "Pen"),
-                            (OverlayTool::Mosaic, "Mosaic"),
-                            (OverlayTool::Text, "Text"),
+                            (OverlayTool::Region, "选区"),
+                            (OverlayTool::Select, "移动"),
+                            (OverlayTool::Rectangle, "矩形"),
+                            (OverlayTool::Ellipse, "椭圆"),
+                            (OverlayTool::Arrow, "箭头"),
+                            (OverlayTool::Freehand, "画笔"),
+                            (OverlayTool::Mosaic, "马赛克"),
+                            (OverlayTool::Text, "文字"),
                         ];
                         for (tool, label) in tools {
                             let selected = overlay.tool == tool;
@@ -1353,13 +1379,13 @@ fn show_selection_toolbar(
 
                         ui.separator();
 
-                        for (w, label) in [(2.0, "S"), (4.0, "M"), (6.0, "L")] {
+                        for (w, label) in [(2.0, "细"), (4.0, "中"), (6.0, "粗")] {
                             let active = (overlay.stroke_width - w).abs() < 0.5;
                             if ui.selectable_label(active, label).clicked() {
                                 overlay.stroke_width = w;
                                 overlay.font_size = match label {
-                                    "S" => 15.0,
-                                    "M" => 20.0,
+                                    "细" => 15.0,
+                                    "中" => 20.0,
                                     _ => 28.0,
                                 };
                             }
@@ -1371,13 +1397,13 @@ fn show_selection_toolbar(
                     // Row 2: Undo/Redo + Export / Copy / Pin / OCR / Cancel actions.
                     ui.horizontal(|ui| {
                         if ui
-                            .add_enabled(overlay.annotations.can_undo(), egui::Button::new("Undo"))
+                            .add_enabled(overlay.annotations.can_undo(), egui::Button::new("撤销"))
                             .clicked()
                         {
                             overlay.annotations.undo();
                         }
                         if ui
-                            .add_enabled(overlay.annotations.can_redo(), egui::Button::new("Redo"))
+                            .add_enabled(overlay.annotations.can_redo(), egui::Button::new("重做"))
                             .clicked()
                         {
                             overlay.annotations.redo();
@@ -1385,7 +1411,7 @@ fn show_selection_toolbar(
                         if ui
                             .add_enabled(
                                 !overlay.annotations.items().is_empty(),
-                                egui::Button::new("Clear"),
+                                egui::Button::new("清空"),
                             )
                             .clicked()
                         {
@@ -1395,25 +1421,34 @@ fn show_selection_toolbar(
 
                         ui.separator();
 
-                        if ui.button("Copy (Enter)").clicked() {
+                        if ui.button("复制 (Enter)").clicked() {
                             overlay.commit_pending_text();
                             if let Some(baked) = overlay.crop_and_bake_selection(full_rect) {
                                 outcome = OverlayOutcome::Copy(baked);
                             }
                         }
-                        if ui.button("Pin (P)").clicked() {
+                        if ui.button("贴图 (P)").clicked() {
                             overlay.commit_pending_text();
                             if let Some(baked) = overlay.crop_and_bake_selection(full_rect) {
                                 outcome = OverlayOutcome::Pin(baked);
                             }
                         }
-                        if ui.button("Save PNG").clicked() {
+                        if ui.button("保存 PNG").clicked() {
                             overlay.commit_pending_text();
                             if let Some(baked) = overlay.crop_and_bake_selection(full_rect) {
                                 outcome = OverlayOutcome::SavePng(baked);
                             }
                         }
-                        if ui.button("Table OCR").clicked() {
+                        if ui.button("文字识别").clicked() {
+                            overlay.commit_pending_text();
+                            if let Some(baked) = overlay.crop_and_bake_selection(full_rect) {
+                                outcome = OverlayOutcome::RunOcr {
+                                    image: baked,
+                                    mode: OcrMode::Text,
+                                };
+                            }
+                        }
+                        if ui.button("表格识别").clicked() {
                             overlay.commit_pending_text();
                             if let Some(baked) = overlay.crop_and_bake_selection(full_rect) {
                                 outcome = OverlayOutcome::RunOcr {
@@ -1422,7 +1457,7 @@ fn show_selection_toolbar(
                                 };
                             }
                         }
-                        if ui.button("Formula OCR").clicked() {
+                        if ui.button("公式识别").clicked() {
                             overlay.commit_pending_text();
                             if let Some(baked) = overlay.crop_and_bake_selection(full_rect) {
                                 outcome = OverlayOutcome::RunOcr {
@@ -1431,7 +1466,7 @@ fn show_selection_toolbar(
                                 };
                             }
                         }
-                        if ui.button("Cancel").clicked() {
+                        if ui.button("取消").clicked() {
                             outcome = OverlayOutcome::Cancelled;
                         }
                     });

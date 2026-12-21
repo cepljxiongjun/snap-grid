@@ -74,6 +74,36 @@ impl TableDocument {
         self.cells.iter().find(|c| c.row == row && c.col == col)
     }
 
+    /// Returns a mutable reference to the text at `(row, col)`, inserting a cell if absent.
+    pub fn cell_text_mut(&mut self, row: u32, col: u32) -> &mut String {
+        if row >= self.rows {
+            self.rows = row + 1;
+        }
+        if col >= self.cols {
+            self.cols = col + 1;
+        }
+        if let Some(idx) = self.cells.iter().position(|c| c.row == row && c.col == col) {
+            return &mut self.cells[idx].text;
+        }
+        let cell = if row == 0 {
+            TableCell::header(row, col, String::new())
+        } else {
+            TableCell::new(row, col, String::new())
+        };
+        self.cells.push(cell);
+        &mut self.cells.last_mut().expect("just pushed").text
+    }
+
+    /// Appends an empty row at the bottom of the table.
+    pub fn add_row(&mut self) {
+        self.rows = self.rows.saturating_add(1);
+    }
+
+    /// Appends an empty column on the right side of the table.
+    pub fn add_col(&mut self) {
+        self.cols = self.cols.saturating_add(1);
+    }
+
     /// Converts the sparse cell list into a dense `rows x cols` grid of display strings.
     pub fn to_dense_grid(&self) -> Vec<Vec<String>> {
         let mut grid = vec![vec![String::new(); self.cols as usize]; self.rows as usize];

@@ -130,8 +130,9 @@ sudo apt-get install -y mingw-w64 zip
 - [x] **原生系统托盘（`app-desktop::tray`）**：Windows 接入 Win32 `Shell_NotifyIconW`（内存生成 16×16 图标与原生右键菜单），Linux 接入纯 Rust D-Bus `org.kde.StatusNotifierItem`（`zbus`，零 GTK/LGPL）；macOS 保留 `NSStatusBar` 扩展位。
 - [x] **原生全局热键（`app-desktop::hotkey`）**：Windows 接入 Win32 `RegisterHotKey` / `WM_HOTKEY` 后台线程，Linux 接入纯 Rust X11 `XGrabKey`（`x11rb`）；macOS / Wayland Portal 保留扩展位。
 
-### P3 — OCR 引擎与结构化导出增强
-- [ ] **真实 OCR 后端接入（`core-ocr`）**：基于 `OcrEngine` Trait 接入本地推理（如 `ort` / `candle` 运行 PaddleOCR、表格结构识别与公式识别模型）或可选的平台原生 OCR（macOS Vision / Windows.Media.Ocr）。
-- [ ] **表格/公式预览与二次校对 UI（`app-desktop` + `core-export`）**：在主窗口增加可编辑表格网格与公式实时预览，支持导出 Word 兼容 MathML、`.xlsx` 多工作表及自定义导出模板。
-- [ ] **macOS 原生托盘/热键与 Wayland GlobalShortcuts Portal**：补齐 macOS `NSStatusBar` / `CGEventTap` 与 Wayland `org.freedesktop.portal.GlobalShortcuts`。
-- [ ] **CI 流水线**：配置 GitHub Actions 在 Linux / macOS / Windows 上自动执行 `cargo check`、`cargo test`、`cargo clippy`、`cargo deny check` 与多平台 Release 打包。
+### P3 — OCR 引擎、中文化与结构化导出增强
+- [x] **全中文 UI 与系统 CJK 字体自适应（`app-desktop::fonts` + `core-annotate`）**：启动时自动加载微软雅黑 / 思源黑体 / 苹方等系统 CJK 字体，修复中文与符号乱码；统一深色高对比度工具栏样式，避免浅色系统下工具栏文字不可见；预上传冻结底图纹理并使用不透明无边框全屏视口消除 Windows 截屏闪烁。
+- [x] **Windows 原生离线中文 OCR 与空间表格聚类（`core-ocr`）**：Windows 10/11 接入内置 `Windows.Media.Ocr`（支持中英文离线识别、自动小图放大/大图限幅、BGRA8 预乘转换与可用语言包自动回退），并通过纯 Rust 空间聚类算法 `cluster_words_into_table` 输出结构化 `TableDocument`。
+- [x] **表格/公式二次校对 UI 与 Word MathML / `.xlsx` 导出（`app-desktop` + `core-export`）**：主窗口支持可编辑表格网格（逐格修改、加行/加列、一键保存 `.xlsx`）、LaTeX 公式实时编辑与 Word 兼容 MathML（含 `xmlns` 命名空间）转换。
+- [x] **CI 流水线（`.github/workflows/ci.yml`）**：配置 GitHub Actions 在 Linux / macOS / Windows 上自动执行 `cargo check`、`cargo test`、`cargo clippy`、`cargo deny check` 与 Windows Release 打包。
+- [ ] **跨平台本地深度学习 OCR（ONNX / Candle）与 macOS 原生能力**：后续可扩展本地公式/表格深度学习模型（如 PaddleOCR / Pix2Text）以及 macOS `NSStatusBar` / `CGEventTap` / Vision OCR 与 Wayland GlobalShortcuts Portal。

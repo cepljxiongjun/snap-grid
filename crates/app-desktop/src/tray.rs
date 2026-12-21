@@ -202,7 +202,7 @@ mod win32_tray {
                         hIcon: hicon,
                         ..Default::default()
                     };
-                    let tip = wide_null("SnapGrid — Screenshot & OCR");
+                    let tip = wide_null("SnapGrid — 跨平台截图与 OCR");
                     let copy_len = tip.len().min(nid.szTip.len());
                     nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
 
@@ -327,10 +327,10 @@ mod win32_tray {
             if menu.is_null() {
                 return;
             }
-            AppendMenuW(menu, MF_STRING, CMD_CAPTURE, wide_null("Freeze & Capture").as_ptr());
-            AppendMenuW(menu, MF_STRING, CMD_SHOW, wide_null("Show SnapGrid").as_ptr());
+            AppendMenuW(menu, MF_STRING, CMD_CAPTURE, wide_null("冻结截屏 (Ctrl+Shift+A)").as_ptr());
+            AppendMenuW(menu, MF_STRING, CMD_SHOW, wide_null("显示 SnapGrid 主窗口").as_ptr());
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
-            AppendMenuW(menu, MF_STRING, CMD_QUIT, wide_null("Quit").as_ptr());
+            AppendMenuW(menu, MF_STRING, CMD_QUIT, wide_null("退出").as_ptr());
 
             let mut pt = POINT { x: 0, y: 0 };
             GetCursorPos(&mut pt);
