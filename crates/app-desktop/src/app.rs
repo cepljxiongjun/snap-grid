@@ -8,7 +8,7 @@ use core_export::{ExportFormat, ExportPayload};
 use core_models::{
     FormulaDisplayMode, ImageRegion, MonitorDescriptor, RecognizedDocument, RectI32,
 };
-use core_ocr::{OcrMode, OcrOptions};
+use core_ocr::{OcrMode, OcrOptions, VisionApiConfig};
 use egui::{ColorImage, TextureHandle, TextureOptions, Vec2};
 use tracing::info;
 
@@ -22,24 +22,24 @@ use crate::worker::{BackgroundWorker, WorkerCommand, WorkerEvent};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OcrLangPreset {
     ZhAndEn,
-    ZhOnly,
     EnOnly,
+    ZhOnly,
 }
 
 impl OcrLangPreset {
     fn label(self) -> &'static str {
         match self {
-            Self::ZhAndEn => "简体中文 + 英文",
+            Self::ZhAndEn => "中英双语融合（推荐）",
+            Self::EnOnly => "仅英文/编码数字 (en-US)",
             Self::ZhOnly => "仅简体中文 (zh-Hans)",
-            Self::EnOnly => "仅英文 (en-US)",
         }
     }
 
     fn tags(self) -> Vec<String> {
         match self {
             Self::ZhAndEn => vec!["zh-Hans".to_owned(), "en-US".to_owned()],
-            Self::ZhOnly => vec!["zh-Hans".to_owned()],
             Self::EnOnly => vec!["en-US".to_owned()],
+            Self::ZhOnly => vec!["zh-Hans".to_owned()],
         }
     }
 }
@@ -56,6 +56,9 @@ pub struct SnapGridApp {
     last_export_format: Option<ExportFormat>,
     last_export_preview: String,
     ocr_lang_preset: OcrLangPreset,
+    ocr_enhance_image: bool,
+    use_vision_api: bool,
+    vision_config: VisionApiConfig,
     annotations: AnnotationStack,
     overlay_session: OverlaySession,
     pin_manager: PinManager,
@@ -93,6 +96,9 @@ impl SnapGridApp {
             last_export_format: None,
             last_export_preview: String::new(),
             ocr_lang_preset: OcrLangPreset::ZhAndEn,
+            ocr_enhance_image: true,
+            use_vision_api: false,
+            vision_config: VisionApiConfig::default(),
             annotations: AnnotationStack::new(),
             overlay_session: OverlaySession::new(),
             pin_manager: PinManager::new(),
@@ -265,15 +271,7 @@ impl SnapGridApp {
             }
             OverlayOutcome::RunOcr { image, mode } => {
                 self.set_last_capture(ctx, image.clone());
-                self.worker.send(WorkerCommand::RunOcr {
-                    image,
-                    options: OcrOptions {
-                        mode,
-                        languages: self.ocr_lang_preset.tags(),
-                        ..OcrOptions::default()
-                    },
-                });
-                self.status_line = format!("正在后台执行 {}...", ocr_mode_label(mode));
+                self.dispatch_ocr(image, mode);
             }
         }
     }
@@ -292,18 +290,30 @@ impl SnapGridApp {
                     });
                 }
                 PinAction::RunOcr { image, mode } => {
-                    self.worker.send(WorkerCommand::RunOcr {
-                        image,
-                        options: OcrOptions {
-                            mode,
-                            languages: self.ocr_lang_preset.tags(),
-                            ..OcrOptions::default()
-                        },
-                    });
-                    self.status_line = format!("正在识别贴图内容（{}）...", ocr_mode_label(mode));
+                    self.dispatch_ocr(image, mode);
                 }
             }
         }
+    }
+
+    fn dispatch_ocr(&mut self, image: ImageRegion, mode: OcrMode) {
+        let options = OcrOptions {
+            mode,
+            languages: self.ocr_lang_preset.tags(),
+            enhance_image: self.ocr_enhance_image,
+            ..OcrOptions::default()
+        };
+        let vision_config = if self.use_vision_api {
+            Some(self.vision_config.clone())
+        } else {
+            None
+        };
+        self.worker.send(WorkerCommand::RunOcr {
+            image,
+            options,
+            vision_config,
+        });
+        self.status_line = format!("正在后台执行 {}...", ocr_mode_label(mode));
     }
 
     fn trigger_ocr(&mut self, mode: OcrMode) {
@@ -311,13 +321,7 @@ impl SnapGridApp {
             ImageRegion::from_rgba(64, 64, vec![255; 64 * 64 * 4], None, 1.0)
                 .expect("valid synthetic buffer")
         });
-        let options = OcrOptions {
-            mode,
-            languages: self.ocr_lang_preset.tags(),
-            ..OcrOptions::default()
-        };
-        self.worker.send(WorkerCommand::RunOcr { image, options });
-        self.status_line = format!("已提交后台 {} 任务...", ocr_mode_label(mode));
+        self.dispatch_ocr(image, mode);
     }
 
     fn trigger_export(&mut self, format: ExportFormat) {
@@ -541,17 +545,69 @@ impl eframe::App for SnapGridApp {
 
                 // 右侧栏：OCR 识别 + 表格/公式二次校对编辑器 + 多格式导出
                 columns[1].group(|ui| {
-                    ui.strong(format!("OCR 识别与二次校对（{}）", self.worker.ocr_engine_name()));
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("识别语言：");
-                        for preset in [
-                            OcrLangPreset::ZhAndEn,
-                            OcrLangPreset::ZhOnly,
-                            OcrLangPreset::EnOnly,
-                        ] {
-                            ui.selectable_value(&mut self.ocr_lang_preset, preset, preset.label());
+                    ui.strong(format!(
+                        "OCR 识别与二次校对（{}）",
+                        if self.use_vision_api {
+                            "高精度视觉模型 OCR"
+                        } else {
+                            self.worker.ocr_engine_name()
                         }
+                    ));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("引擎：");
+                        ui.selectable_value(&mut self.use_vision_api, false, "本地增强 OCR");
+                        ui.selectable_value(
+                            &mut self.use_vision_api,
+                            true,
+                            "视觉模型 API / Ollama",
+                        );
                     });
+                    if !self.use_vision_api {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("识别语言：");
+                            for preset in [
+                                OcrLangPreset::ZhAndEn,
+                                OcrLangPreset::EnOnly,
+                                OcrLangPreset::ZhOnly,
+                            ] {
+                                ui.selectable_value(
+                                    &mut self.ocr_lang_preset,
+                                    preset,
+                                    preset.label(),
+                                );
+                            }
+                        });
+                        ui.checkbox(
+                            &mut self.ocr_enhance_image,
+                            "图像增强预处理（3×放大 / 深色反转 / 去色边锐化，大幅提升编号与小字准确率）",
+                        );
+                    } else {
+                        egui::Grid::new("vision_api_grid")
+                            .num_columns(2)
+                            .spacing([6.0, 4.0])
+                            .show(ui, |ui| {
+                                ui.label("接口 URL：");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.vision_config.endpoint)
+                                        .desired_width(f32::INFINITY),
+                                );
+                                ui.end_row();
+                                ui.label("模型名称：");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.vision_config.model)
+                                        .desired_width(f32::INFINITY),
+                                );
+                                ui.end_row();
+                                ui.label("API Key：");
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.vision_config.api_key)
+                                        .password(true)
+                                        .hint_text("本地 Ollama 可留空")
+                                        .desired_width(f32::INFINITY),
+                                );
+                                ui.end_row();
+                            });
+                    }
                     ui.horizontal_wrapped(|ui| {
                         if ui.button("文字识别").clicked() {
                             self.trigger_ocr(OcrMode::Text);

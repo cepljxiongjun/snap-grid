@@ -125,7 +125,7 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "app-desktop"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "arboard",
  "core-annotate",
@@ -536,7 +536,7 @@ checksum = "9885fa71e26b8ab7855e2ec7cae6e9b380edff76cd052e07c683a0319d51b3a2"
 
 [[package]]
 name = "core-annotate"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "ab_glyph",
  "core-models",
@@ -547,7 +547,7 @@ dependencies = [
 
 [[package]]
 name = "core-capture"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "core-models",
  "image",
@@ -558,7 +558,7 @@ dependencies = [
 
 [[package]]
 name = "core-export"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "core-models",
  "latex2mathml",
@@ -609,7 +609,7 @@ dependencies = [
 
 [[package]]
 name = "core-models"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "image",
  "serde",
@@ -618,14 +618,16 @@ dependencies = [
 
 [[package]]
 name = "core-ocr"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "core-models",
  "image",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "tracing",
  "windows",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

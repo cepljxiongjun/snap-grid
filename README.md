@@ -132,7 +132,10 @@ sudo apt-get install -y mingw-w64 zip
 
 ### P3 — OCR 引擎、中文化与结构化导出增强
 - [x] **全中文 UI 与系统 CJK 字体自适应（`app-desktop::fonts` + `core-annotate`）**：启动时自动加载微软雅黑 / 思源黑体 / 苹方等系统 CJK 字体，修复中文与符号乱码；统一深色高对比度工具栏样式，避免浅色系统下工具栏文字不可见；预上传冻结底图纹理并使用不透明无边框全屏视口消除 Windows 截屏闪烁。
-- [x] **Windows 原生离线中文 OCR 与空间表格聚类（`core-ocr`）**：Windows 10/11 接入内置 `Windows.Media.Ocr`（支持中英文离线识别、自动小图放大/大图限幅、BGRA8 预乘转换与可用语言包自动回退），并通过纯 Rust 空间聚类算法 `cluster_words_into_table` 输出结构化 `TableDocument`。
+- [x] **Windows 原生增强离线 OCR + 双语融合 + 可选视觉大模型 OCR（`core-ocr`）**：
+  - 本地增强预处理（`preprocess.rs`）：Rec.709 灰度去 ClearType 彩边、深色背景自动反转、对比度拉伸、2×/3× 高分放大、3×3 锐化与 32px 白边静区。
+  - 中英双语空间融合（`merge_bilingual_words`）：并行运行 `zh-Hans` 与 `en-US` 并按框重合度择优融合，修复编号与字母被误识别为中文/符号的问题（如 `SOM×佣0938` → `SOMX000938`、`*` → `X`），并采用 X 区间投影支持左/中/右对齐表格列聚类。
+  - 可选高精度视觉模型 OCR（`vision_http.rs`）：Windows 端通过原生 `winhttp.dll`（零 OpenSSL/C 依赖）直接对接本地 Ollama（如 `qwen2.5vl`）或兼容 OpenAI 协议的视觉大模型 API。
 - [x] **表格/公式二次校对 UI 与 Word MathML / `.xlsx` 导出（`app-desktop` + `core-export`）**：主窗口支持可编辑表格网格（逐格修改、加行/加列、一键保存 `.xlsx`）、LaTeX 公式实时编辑与 Word 兼容 MathML（含 `xmlns` 命名空间）转换。
 - [x] **CI 流水线（`.github/workflows/ci.yml`）**：配置 GitHub Actions 在 Linux / macOS / Windows 上自动执行 `cargo check`、`cargo test`、`cargo clippy`、`cargo deny check` 与 Windows Release 打包。
 - [ ] **跨平台本地深度学习 OCR（ONNX / Candle）与 macOS 原生能力**：后续可扩展本地公式/表格深度学习模型（如 PaddleOCR / Pix2Text）以及 macOS `NSStatusBar` / `CGEventTap` / Vision OCR 与 Wayland GlobalShortcuts Portal。

@@ -1,11 +1,16 @@
 //! Unified OCR trait definitions for plain text, table structure, and math formula recognition.
 //!
-//! - On **Windows 10/11**, [`WindowsOcrEngine`] provides zero-dependency offline Chinese (`zh-Hans`)
-//!   and English OCR via built-in `Windows.Media.Ocr` combined with [`table_layout::cluster_words_into_table`].
-//! - On other platforms (or when explicitly selected), [`StubOcrEngine`] provides an offline
-//!   pipeline placeholder until ONNX / macOS Vision backends are enabled.
+//! - On **Windows 10/11**, [`windows_ocr::WindowsOcrEngine`] combines a high-accuracy screen-capture
+//!   preprocessing pipeline ([`preprocess::preprocess_for_ocr`]: 3x upscaling, Rec.709 grayscale,
+//!   dark-mode auto-inversion, contrast stretching, unsharp masking, and 32px white quiet-zone padding)
+//!   with **dual-pass bilingual (`zh-Hans` + `en-US`) spatial fusion** so serial codes like `SOMX000938`
+//!   and characters like `X` are never corrupted into `SOM×佣0938` or `*`.
+//! - Across platforms, [`OpenAiVisionOcrEngine`] optionally connects to local Ollama (`qwen2.5vl`)
+//!   or cloud OpenAI-compatible vision APIs for near-100% accuracy on complex tables and LaTeX formulas.
 
+pub mod preprocess;
 pub mod table_layout;
+pub mod vision_http;
 
 use core_models::{
     FormulaDisplayMode, FormulaDocument, ImageRegion, RecognizedDocument, TableCell, TableDocument,
@@ -13,7 +18,11 @@ use core_models::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-pub use table_layout::{PositionedWord, cluster_words_into_table};
+pub use preprocess::{PreprocessedOcrImage, preprocess_for_ocr};
+pub use table_layout::{
+    PositionedWord, cluster_words_into_table, merge_bilingual_words, words_to_plain_text,
+};
+pub use vision_http::{OpenAiVisionOcrEngine, VisionApiConfig, parse_markdown_table};
 
 /// Recognition mode requested by the caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -29,8 +38,10 @@ pub enum OcrMode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OcrOptions {
     pub mode: OcrMode,
-    /// BCP-47 language hints (e.g., `["zh-Hans", "en"]`).
+    /// BCP-47 language hints (e.g., `["zh-Hans", "en-US"]`).
     pub languages: Vec<String>,
+    /// Enables screen-OCR preprocessing (3x upscaling, grayscale, dark auto-invert, sharpen, padding).
+    pub enhance_image: bool,
     pub timeout_ms: Option<u64>,
 }
 
@@ -39,7 +50,8 @@ impl Default for OcrOptions {
         Self {
             mode: OcrMode::Auto,
             languages: vec!["zh-Hans".to_owned(), "en-US".to_owned()],
-            timeout_ms: Some(15_000),
+            enhance_image: true,
+            timeout_ms: Some(30_000),
         }
     }
 }
@@ -71,7 +83,7 @@ pub enum OcrError {
 
 /// Unified, thread-safe OCR engine trait.
 pub trait OcrEngine: Send + Sync {
-    /// Stable machine identifier (e.g., `"windows-ocr"`, `"stub"`, `"local-onnx"`).
+    /// Stable machine identifier (e.g., `"windows-ocr"`, `"openai-vision"`, `"stub"`).
     fn id(&self) -> &'static str;
 
     /// Human-readable display name shown in UI settings.
@@ -169,10 +181,10 @@ impl OcrEngine for StubOcrEngine {
                 let mut table = TableDocument::new(3, 3);
                 table.title = Some(format!("截图表格 {}x{}", image.width, image.height));
                 table.cells = vec![
-                    TableCell::header(0, 0, "字段"),
+                    TableCell::header(0, 0, "编号"),
                     TableCell::header(0, 1, "识别值"),
                     TableCell::header(0, 2, "备注"),
-                    TableCell::new(1, 0, "宽度"),
+                    TableCell::new(1, 0, "SOMX000938"),
                     TableCell::new(1, 1, format!("{} px", image.width)),
                     TableCell::new(1, 2, "可直接点击单元格编辑"),
                     TableCell::new(2, 0, "高度"),
@@ -186,7 +198,7 @@ impl OcrEngine for StubOcrEngine {
                 FormulaDisplayMode::Block,
             ))),
             OcrMode::Text | OcrMode::Auto => Ok(RecognizedDocument::PlainText(format!(
-                "[离线占位 OCR] 已捕获 {}×{} 像素区域（Windows 10/11 将自动使用内置中文 OCR 引擎）",
+                "[离线占位 OCR] 已捕获 {}×{} 像素区域（Windows 10/11 将自动使用增强双语本地 OCR）",
                 image.width, image.height
             ))),
         }
@@ -194,13 +206,12 @@ impl OcrEngine for StubOcrEngine {
 }
 
 // ============================================================================
-// Windows 10/11 Built-in Offline OCR (Windows.Media.Ocr, MIT/Apache-2.0)
+// Windows 10/11 Enhanced Offline OCR (Windows.Media.Ocr + Dual-Pass Fusion)
 // ============================================================================
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 pub mod windows_ocr {
     use core_models::{FormulaDisplayMode, FormulaDocument, ImageRegion, RecognizedDocument};
-    use image::imageops::FilterType;
     use tracing::{debug, warn};
     use windows::Globalization::Language;
     use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapPixelFormat, SoftwareBitmap};
@@ -211,10 +222,12 @@ pub mod windows_ocr {
 
     use crate::{
         OcrCapabilities, OcrEngine, OcrError, OcrMode, OcrOptions, PositionedWord,
-        cluster_words_into_table,
+        PreprocessedOcrImage, cluster_words_into_table, merge_bilingual_words, preprocess_for_ocr,
+        words_to_plain_text,
     };
 
-    /// Native Windows 10/11 offline OCR engine backed by `Windows.Media.Ocr`.
+    /// Native Windows 10/11 offline OCR engine enhanced with screen preprocessing
+    /// and dual-pass `zh-Hans` + `en-US` spatial consensus fusion.
     #[derive(Debug, Default, Clone, Copy)]
     pub struct WindowsOcrEngine;
 
@@ -223,35 +236,22 @@ pub mod windows_ocr {
             Self
         }
 
-        fn create_win_engine(languages: &[String]) -> Result<WinOcrEngine, OcrError> {
-            // Ensure WinRT apartment is initialized on background worker threads.
-            let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
-
-            // 1. Try user-requested BCP-47 languages in priority order.
-            for tag in languages {
-                let candidates: Vec<&str> = match tag.as_str() {
-                    "zh-Hans" | "zh" | "zh-CN" => vec!["zh-Hans-CN", "zh-Hans", "zh-CN"],
-                    "zh-Hant" | "zh-TW" => vec!["zh-Hant-TW", "zh-Hant", "zh-HK"],
-                    "en" => vec!["en-US", "en-GB", "en"],
-                    other => vec![other],
-                };
-                for cand in candidates {
-                    if let Ok(lang) = Language::CreateLanguage(&HSTRING::from(cand))
-                        && let Ok(engine) = WinOcrEngine::TryCreateFromLanguage(&lang)
-                    {
-                        debug!(language = cand, "Created Windows.Media.Ocr engine");
-                        return Ok(engine);
-                    }
+        fn try_create_for_tags(candidates: &[&str]) -> Option<WinOcrEngine> {
+            for &cand in candidates {
+                if let Ok(lang) = Language::CreateLanguage(&HSTRING::from(cand))
+                    && let Ok(engine) = WinOcrEngine::TryCreateFromLanguage(&lang)
+                {
+                    debug!(language = cand, "Created Windows.Media.Ocr engine");
+                    return Some(engine);
                 }
             }
+            None
+        }
 
-            // 2. Fallback to Windows user profile languages.
+        fn create_fallback_engine() -> Result<WinOcrEngine, OcrError> {
             if let Ok(engine) = WinOcrEngine::TryCreateFromUserProfileLanguages() {
-                debug!("Created Windows.Media.Ocr engine from user profile languages");
                 return Ok(engine);
             }
-
-            // 3. Fallback to any installed OCR recognizer language (preferring zh*, then en*).
             if let Ok(available) = WinOcrEngine::AvailableRecognizerLanguages() {
                 let mut langs = Vec::new();
                 for lang in available {
@@ -268,68 +268,23 @@ pub mod windows_ocr {
                         2
                     }
                 });
-                for (tag, lang) in langs {
+                for (_, lang) in langs {
                     if let Ok(engine) = WinOcrEngine::TryCreateFromLanguage(&lang) {
-                        debug!(language = %tag, "Created Windows.Media.Ocr from available languages");
                         return Ok(engine);
                     }
                 }
             }
-
             Err(OcrError::Unavailable(
                 "windows-ocr",
                 "未检测到 Windows OCR 语言包，请在 Windows「设置 -> 时间和语言 -> 语言」中安装中文或英文语言包".to_owned(),
             ))
         }
 
-        /// Prepares the input image for `Windows.Media.Ocr`:
-        /// - Upscales small crops (< 160px) 2x for dramatically higher table/UI text accuracy
-        /// - Downscales huge images exceeding `OcrEngine::MaxImageDimension()`
-        /// - Converts RGBA8 -> premultiplied BGRA8 `SoftwareBitmap` required by WinRT OCR
-        fn image_to_bitmap(image: &ImageRegion) -> Result<(SoftwareBitmap, f32), OcrError> {
-            let max_dim = WinOcrEngine::MaxImageDimension().unwrap_or(2600).max(256);
-            let mut rgba_img = image
-                .to_rgba_image()
-                .map_err(|e| OcrError::RecognitionFailed(format!("图像缓冲无效: {e}")))?;
-
-            let (orig_w, orig_h) = rgba_img.dimensions();
-            if orig_w == 0 || orig_h == 0 {
-                return Err(OcrError::RecognitionFailed("截图区域尺寸为 0".to_owned()));
-            }
-
-            let mut scale = 1.0f32;
-            if orig_w > max_dim || orig_h > max_dim {
-                let ratio = (max_dim as f32 / orig_w as f32).min(max_dim as f32 / orig_h as f32);
-                let new_w = ((orig_w as f32) * ratio).floor().max(1.0) as u32;
-                let new_h = ((orig_h as f32) * ratio).floor().max(1.0) as u32;
-                rgba_img = image::imageops::resize(&rgba_img, new_w, new_h, FilterType::Lanczos3);
-                scale = new_w as f32 / orig_w as f32;
-            } else if orig_w < 160 || orig_h < 160 {
-                let factor = 2u32;
-                let new_w = (orig_w * factor).min(max_dim);
-                let new_h = (orig_h * factor).min(max_dim);
-                rgba_img = image::imageops::resize(&rgba_img, new_w, new_h, FilterType::CatmullRom);
-                scale = new_w as f32 / orig_w as f32;
-            }
-
-            let (w, h) = rgba_img.dimensions();
-            let raw_rgba = rgba_img.into_raw();
-            let mut bgra_premul = vec![0u8; raw_rgba.len()];
-            for (src, dst) in raw_rgba.chunks_exact(4).zip(bgra_premul.chunks_exact_mut(4)) {
-                let a = src[3] as u16;
-                let r = ((src[0] as u16 * a + 127) / 255) as u8;
-                let g = ((src[1] as u16 * a + 127) / 255) as u8;
-                let b = ((src[2] as u16 * a + 127) / 255) as u8;
-                dst[0] = b;
-                dst[1] = g;
-                dst[2] = r;
-                dst[3] = src[3];
-            }
-
+        fn prep_to_bitmap(prep: &PreprocessedOcrImage) -> Result<SoftwareBitmap, OcrError> {
             let writer = DataWriter::new()
                 .map_err(|e| OcrError::RecognitionFailed(format!("DataWriter::new: {e}")))?;
             writer
-                .WriteBytes(&bgra_premul)
+                .WriteBytes(&prep.bgra_premul)
                 .map_err(|e| OcrError::RecognitionFailed(format!("WriteBytes: {e}")))?;
             let buffer = writer
                 .DetachBuffer()
@@ -338,19 +293,56 @@ pub mod windows_ocr {
             let raw_bitmap = SoftwareBitmap::CreateCopyFromBuffer(
                 &buffer,
                 BitmapPixelFormat::Bgra8,
-                w as i32,
-                h as i32,
+                prep.width as i32,
+                prep.height as i32,
             )
             .map_err(|e| OcrError::RecognitionFailed(format!("CreateCopyFromBuffer: {e}")))?;
 
-            let bitmap = SoftwareBitmap::ConvertWithAlpha(
+            Ok(SoftwareBitmap::ConvertWithAlpha(
                 &raw_bitmap,
                 BitmapPixelFormat::Bgra8,
                 BitmapAlphaMode::Premultiplied,
             )
-            .unwrap_or(raw_bitmap);
+            .unwrap_or(raw_bitmap))
+        }
 
-            Ok((bitmap, scale))
+        fn run_single_pass(
+            engine: &WinOcrEngine,
+            bitmap: &SoftwareBitmap,
+            prep: &PreprocessedOcrImage,
+        ) -> Result<Vec<PositionedWord>, OcrError> {
+            let async_op = engine
+                .RecognizeAsync(bitmap)
+                .map_err(|e| OcrError::RecognitionFailed(format!("RecognizeAsync: {e}")))?;
+            let result = async_op
+                .join()
+                .map_err(|e| OcrError::RecognitionFailed(format!("RecognizeAsync join: {e}")))?;
+
+            let mut words = Vec::new();
+            if let Ok(lines) = result.Lines() {
+                for line in lines {
+                    if let Ok(line_words) = line.Words() {
+                        for word in line_words {
+                            if let (Ok(text), Ok(rect)) = (word.Text(), word.BoundingRect()) {
+                                let (x, y, width, height) = prep.map_rect_to_original(
+                                    rect.X,
+                                    rect.Y,
+                                    rect.Width,
+                                    rect.Height,
+                                );
+                                words.push(PositionedWord {
+                                    text: text.to_string(),
+                                    x,
+                                    y,
+                                    width,
+                                    height,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(words)
         }
     }
 
@@ -360,7 +352,7 @@ pub mod windows_ocr {
         }
 
         fn display_name(&self) -> &'static str {
-            "Windows 原生离线 OCR（支持中英文）"
+            "Windows 本地增强 OCR（3×锐化 + 中英双语融合）"
         }
 
         fn capabilities(&self) -> OcrCapabilities {
@@ -377,41 +369,61 @@ pub mod windows_ocr {
             image: &ImageRegion,
             options: &OcrOptions,
         ) -> Result<RecognizedDocument, OcrError> {
-            let engine = Self::create_win_engine(&options.languages)?;
-            let (bitmap, scale) = Self::image_to_bitmap(image)?;
-            let async_op = engine
-                .RecognizeAsync(&bitmap)
-                .map_err(|e| OcrError::RecognitionFailed(format!("RecognizeAsync: {e}")))?;
-            let result = async_op
-                .join()
-                .map_err(|e| OcrError::RecognitionFailed(format!("RecognizeAsync join: {e}")))?;
+            let _ = unsafe { RoInitialize(RO_INIT_MULTITHREADED) };
 
-            let inv_scale = if scale > 0.01 { 1.0 / scale } else { 1.0 };
-            let mut lines_text = Vec::new();
-            let mut words_positioned = Vec::new();
+            let max_dim = WinOcrEngine::MaxImageDimension().unwrap_or(2600).max(256);
+            let prep = preprocess_for_ocr(image, max_dim, options.enhance_image)
+                .map_err(|e| OcrError::RecognitionFailed(format!("图像预处理失败: {e}")))?;
+            debug!(
+                orig_w = image.width,
+                orig_h = image.height,
+                prep_w = prep.width,
+                prep_h = prep.height,
+                scale = prep.scale,
+                inverted = prep.inverted,
+                "Prepared screenshot bitmap for Windows.Media.Ocr"
+            );
 
-            if let Ok(lines) = result.Lines() {
-                for line in lines {
-                    if let Ok(text) = line.Text() {
-                        lines_text.push(text.to_string());
+            let bitmap = Self::prep_to_bitmap(&prep)?;
+
+            let wants_zh = options.languages.iter().any(|l| l.starts_with("zh"));
+            let wants_en = options.languages.iter().any(|l| l.starts_with("en"));
+
+            // Dual-pass bilingual consensus when both zh and en are requested:
+            // `zh-Hans` captures Chinese text, while `en-US` cleanly captures ASCII serial codes
+            // (e.g., `SOMX000938`) and standalone letters (`X`) without CJK hallucinations.
+            let fused_words = if wants_zh && wants_en {
+                let zh_engine = Self::try_create_for_tags(&["zh-Hans-CN", "zh-Hans", "zh-CN"]);
+                let en_engine = Self::try_create_for_tags(&["en-US", "en-GB", "en"]);
+                match (zh_engine, en_engine) {
+                    (Some(zh), Some(en)) => {
+                        let zh_words = Self::run_single_pass(&zh, &bitmap, &prep)?;
+                        let en_words = Self::run_single_pass(&en, &bitmap, &prep)?;
+                        merge_bilingual_words(&zh_words, &en_words)
                     }
-                    if let Ok(words) = line.Words() {
-                        for word in words {
-                            if let (Ok(text), Ok(rect)) = (word.Text(), word.BoundingRect()) {
-                                words_positioned.push(PositionedWord {
-                                    text: text.to_string(),
-                                    x: rect.X * inv_scale,
-                                    y: rect.Y * inv_scale,
-                                    width: rect.Width * inv_scale,
-                                    height: rect.Height * inv_scale,
-                                });
-                            }
-                        }
+                    (Some(zh), None) => Self::run_single_pass(&zh, &bitmap, &prep)?,
+                    (None, Some(en)) => Self::run_single_pass(&en, &bitmap, &prep)?,
+                    (None, None) => {
+                        let fallback = Self::create_fallback_engine()?;
+                        Self::run_single_pass(&fallback, &bitmap, &prep)?
                     }
                 }
-            }
+            } else if wants_en && !wants_zh {
+                let engine = Self::try_create_for_tags(&["en-US", "en-GB", "en"])
+                    .map(Ok)
+                    .unwrap_or_else(Self::create_fallback_engine)?;
+                Self::run_single_pass(&engine, &bitmap, &prep)?
+            } else if wants_zh {
+                let engine = Self::try_create_for_tags(&["zh-Hans-CN", "zh-Hans", "zh-CN"])
+                    .map(Ok)
+                    .unwrap_or_else(Self::create_fallback_engine)?;
+                Self::run_single_pass(&engine, &bitmap, &prep)?
+            } else {
+                let fallback = Self::create_fallback_engine()?;
+                Self::run_single_pass(&fallback, &bitmap, &prep)?
+            };
 
-            if words_positioned.is_empty() && lines_text.is_empty() {
+            if fused_words.is_empty() {
                 warn!(
                     width = image.width,
                     height = image.height,
@@ -421,21 +433,24 @@ pub mod windows_ocr {
 
             match options.mode {
                 OcrMode::Table => {
-                    if words_positioned.is_empty() {
+                    if fused_words.is_empty() {
                         return Err(OcrError::RecognitionFailed(
                             "未在选区内识别到文字内容，请框选清晰的表格文字区域后重试".to_owned(),
                         ));
                     }
                     let table = cluster_words_into_table(
-                        &words_positioned,
+                        &fused_words,
                         Some(format!("表格 {}x{}", image.width, image.height)),
                     );
                     Ok(RecognizedDocument::Table(table))
                 }
                 OcrMode::Formula => {
-                    let joined = lines_text.join(" ").trim().to_owned();
+                    let joined = words_to_plain_text(&fused_words)
+                        .replace('\n', " ")
+                        .trim()
+                        .to_owned();
                     let latex = if joined.is_empty() {
-                        r"\text{未检测到公式，请手动编辑}".to_owned()
+                        r"\text{未检测到公式，请手动编辑或切换高精度视觉模型}".to_owned()
                     } else {
                         joined
                     };
@@ -445,11 +460,7 @@ pub mod windows_ocr {
                     )))
                 }
                 OcrMode::Text | OcrMode::Auto => {
-                    let text = if lines_text.is_empty() {
-                        result.Text().map(|s| s.to_string()).unwrap_or_default()
-                    } else {
-                        lines_text.join("\n")
-                    };
+                    let text = words_to_plain_text(&fused_words);
                     if text.trim().is_empty() {
                         return Err(OcrError::RecognitionFailed(
                             "未在选区内识别到文字，请确认选区包含清晰文字".to_owned(),

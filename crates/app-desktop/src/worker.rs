@@ -7,7 +7,9 @@ use std::thread::{self, JoinHandle};
 use core_capture::{DesktopSnapshot, ScreenCapturer, XcapCapturer};
 use core_export::{ExportFormat, ExportPayload, export_document, export_table_xlsx_file};
 use core_models::{ImageRegion, MonitorDescriptor, RecognizedDocument, TableDocument};
-use core_ocr::{OcrEngine, OcrOptions, default_platform_ocr_engine};
+use core_ocr::{
+    OcrEngine, OcrOptions, OpenAiVisionOcrEngine, VisionApiConfig, default_platform_ocr_engine,
+};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use tracing::{debug, error, info};
 
@@ -36,6 +38,7 @@ pub enum WorkerCommand {
     RunOcr {
         image: ImageRegion,
         options: OcrOptions,
+        vision_config: Option<VisionApiConfig>,
     },
     ExportDocument {
         document: RecognizedDocument,
@@ -137,13 +140,28 @@ impl BackgroundWorker {
                                 Err(err) => WorkerEvent::Error(err.to_string()),
                             }
                         }
-                        WorkerCommand::RunOcr { image, options } => {
-                            match ocr_engine.recognize(&image, &options) {
-                                Ok(document) => WorkerEvent::OcrCompleted {
-                                    engine_name: ocr_engine.display_name(),
-                                    document,
-                                },
-                                Err(err) => WorkerEvent::Error(err.to_string()),
+                        WorkerCommand::RunOcr {
+                            image,
+                            options,
+                            vision_config,
+                        } => {
+                            if let Some(cfg) = vision_config {
+                                let engine = OpenAiVisionOcrEngine::new(cfg);
+                                match engine.recognize(&image, &options) {
+                                    Ok(document) => WorkerEvent::OcrCompleted {
+                                        engine_name: engine.display_name(),
+                                        document,
+                                    },
+                                    Err(err) => WorkerEvent::Error(err.to_string()),
+                                }
+                            } else {
+                                match ocr_engine.recognize(&image, &options) {
+                                    Ok(document) => WorkerEvent::OcrCompleted {
+                                        engine_name: ocr_engine.display_name(),
+                                        document,
+                                    },
+                                    Err(err) => WorkerEvent::Error(err.to_string()),
+                                }
                             }
                         }
                         WorkerCommand::ExportDocument { document, format } => {

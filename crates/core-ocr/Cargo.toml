@@ -11,6 +11,7 @@ description = "Unified OCR, table recognition, and formula recognition trait abs
 core-models.workspace = true
 image.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
@@ -23,6 +24,7 @@ windows = { version = "0.62", features = [
     "Storage_Streams",
     "Win32_System_WinRT",
 ] }
+windows-sys = { version = "0.61.2", features = ["Win32_Networking_WinHttp"] }
 
 [lints]
 workspace = true
