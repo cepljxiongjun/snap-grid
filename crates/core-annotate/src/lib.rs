@@ -6,5 +6,7 @@ pub mod raster;
 pub mod shape;
 
 pub use command::{AnnotationCommand, AnnotationStack};
-pub use raster::{AnnotateError, rasterize_annotations};
+pub use raster::{
+    AnnotateError, RasterOptions, rasterize_annotations, rasterize_annotations_with_options,
+};
 pub use shape::{AnnotationId, AnnotationItem, AnnotationKind, StrokeStyle};

@@ -42,10 +42,11 @@ snap-grid/
 1. **`crates/app-desktop`**（桌面宿主与交互壳层）
    - 基于 `eframe::Renderer::Wgpu` 启动主窗口，维护纯 Rust 多视口生命周期，Release 模式下自动启用 `windows_subsystem = "windows"` 隐藏控制台黑框。
    - `worker.rs`：通过 `crossbeam-channel` 将全屏冻结抓屏、剪贴板读写、PNG 保存、OCR、导出任务派发到独立后台线程，完成后通过 `egui::Context::request_repaint()` 唤醒 UI。
-   - `overlay.rs`：全屏冻结多显示器透明无边框选区视口，支持鼠标框选、8 方向手柄微调、拖拽移动、方向键逐像素微调、11×11 实时像素放大镜、RGB/Hex 与物理尺寸 HUD，以及浮动操作工具栏（复制 / 贴图 / 保存 PNG / 表格与公式 OCR）。
+   - `overlay.rs`：全屏冻结多显示器透明无边框选区视口，支持鼠标框选、8 方向手柄微调、拖拽移动、方向键逐像素微调、11×11 实时像素放大镜、RGB/Hex 与物理尺寸 HUD，以及**实时矢量标注编辑**（矩形 / 椭圆 / 箭头 / 手绘 / 马赛克 / 文本、选中拖拽、色板与线宽切换、`Ctrl+Z` / `Ctrl+Shift+Z` 撤销重做，并在复制/贴图/保存/OCR 时自动光栅化合成）。
    - `pin.rs`：多窗口置顶无边框贴图管理器（`PinManager`），支持左键拖拽移动、滚轮缩放（25%–400%）、`Ctrl+滚轮` 或滑块调节透明度（20%–100%）以及悬停快捷操作条。
    - `clipboard.rs`：基于 `arboard`（MIT / Apache-2.0）实现跨平台剪贴板写入（RGBA 图像、纯文本/Markdown/LaTeX、HTML + 纯文本回退）。
-   - `tray.rs` / `hotkey.rs`：系统托盘与全局快捷键抽象接口及占位实现（避免 Linux 下引入 LGPL GTK）。
+   - `tray.rs`：零 LGPL 原生系统托盘——Windows 接入 Win32 `Shell_NotifyIconW`（内置 16×16 内存图标、左键截图、右键原生菜单），Linux 接入纯 Rust D-Bus `org.kde.StatusNotifierItem`（`zbus`，MIT，零 GTK）。
+   - `hotkey.rs`：零 LGPL 原生全局热键——Windows 接入 Win32 `RegisterHotKey` / `WM_HOTKEY` 独立消息线程，Linux 接入纯 Rust X11 `XGrabKey`（`x11rb`，MIT/Apache-2.0，兼容 NumLock/CapsLock 掩码），无桌面会话时自动平滑降级。
 
 2. **`crates/core-models`**（核心 IR 模型）
    - 几何与屏幕元数据：`Point2D`、`RectI32`（支持多屏负坐标）、`RectU32`、`ColorRgba`、`MonitorDescriptor`（含 HiDPI 逻辑/物理坐标换算与虚拟桌面联合包围盒 `virtual_desktop_bounds`）。
@@ -57,9 +58,9 @@ snap-grid/
    - 支持枚举多显示器元数据、主屏捕获、单屏/区域捕获，以及多显示器混合 DPI 同步快照 `capture_all_monitors()`（返回 `DesktopSnapshot`）。
 
 4. **`crates/core-annotate`**（矢量标注引擎）
-   - `shape.rs`：定义矩形、椭圆、箭头、手绘路径、马赛克、文本等非破坏性矢量图元（`AnnotationKind`）。
+   - `shape.rs`：定义矩形、椭圆、箭头、手绘路径、马赛克、文本等非破坏性矢量图元（`AnnotationKind`），提供命中检测（`hit_test`）、包围盒计算与裁剪坐标映射（`transform_to_crop`）。
    - `command.rs`：基于命令模式的 `AnnotationCommand` 与 `AnnotationStack`，提供确定性的执行、撤销（`undo`）与重做（`redo`）。
-   - `raster.rs`：基于 `tiny-skia` 将矢量标注合成为 RGBA8 像素输出（用于保存图片与写入剪贴板）。
+   - `raster.rs`：基于 `tiny-skia`（BSD-3-Clause）+ 像素块均值化马赛克滤波 + `ab_glyph`（Apache-2.0）纯 Rust OpenType 抗锯齿字体渲染，将所有矢量标注合成为 RGBA8 像素输出。
 
 5. **`crates/core-ocr`**（统一 OCR 接口）
    - 定义线程安全的 `OcrEngine` Trait（`id` / `display_name` / `capabilities` / `recognize` / `recognize_table` / `recognize_formula`），支持文本、表格与公式识别模式。
@@ -109,7 +110,7 @@ cargo build --release -p app-desktop
 ```bash
 rustup target add x86_64-pc-windows-gnu
 sudo apt-get install -y mingw-w64 zip
-cargo build --release --target x86_64-pc-windows-gnu -p app-desktop
+./scripts/package-windows.sh
 ```
 
 ---
@@ -121,15 +122,16 @@ cargo build --release --target x86_64-pc-windows-gnu -p app-desktop
 - [x] **多显示器与 HiDPI 适配（`core-models` + `core-capture` + `app-desktop`）**：新增 `DesktopSnapshot` 与 `capture_all_monitors()`，按每屏原生 DPI 独立映射逻辑/物理坐标，兼容混合 DPI 与负坐标多屏布局。
 - [x] **剪贴板集成与多窗口贴图（`app-desktop::clipboard` + `app-desktop::pin`）**：接入 `arboard`（MIT/Apache-2.0）支持 RGBA 图像、纯文本、Markdown 与 HTML 剪贴板写入；实现多窗口置顶无边框贴图（滚轮缩放、`Ctrl+滚轮` 透明度调节、拖拽移动与一键复制/保存）。
 
-### P1 — 矢量标注完善
-- [ ] **实时矢量编辑（`core-annotate` + `app-desktop`）**：在冻结选区覆盖层与 `AnnotationStack` 之间建立双向交互（矩形/箭头/手绘/选中/拖拽、属性工具栏、快捷键 `Ctrl+Z` / `Ctrl+Shift+Z`，并在复制/贴图/保存前通过 `rasterize_annotations` 合成）。
-- [ ] **完善 `tiny-skia` 光栅化（`core-annotate`）**：补齐马赛克区域像素均值化/高斯模糊滤波，以及基于纯 Rust 字体渲染（如 `swash` / `parley` / `ab_glyph`）的矢量文字标注合成。
+### P1 — 矢量标注完善（已完成）
+- [x] **实时矢量编辑（`core-annotate` + `app-desktop::overlay`）**：在冻结选区覆盖层与 `AnnotationStack` 之间建立双向交互（矩形/椭圆/箭头/手绘/马赛克/文本、选中拖拽与删除、色板与线宽切换、快捷键 `Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y`，并在复制/贴图/保存/OCR 前通过 `rasterize_annotations` 合成）。
+- [x] **完善 `tiny-skia` 光栅化（`core-annotate::raster`）**：补齐马赛克区域像素块均值化滤波，并接入 `ab_glyph`（Apache-2.0）纯 Rust OpenType 抗锯齿文字光栅化（支持自动发现系统字体与无字体环境纯 Rust 位图回退）。
 
-### P2 — 系统级桌面能力（零 LGPL）
-- [ ] **原生系统托盘（`app-desktop::tray`）**：Windows 接入 Win32 `Shell_NotifyIconW`，macOS 接入 `NSStatusBar`，Linux 接入纯 Rust D-Bus StatusNotifierItem（避免 GTK/LGPL）。
-- [ ] **原生全局热键（`app-desktop::hotkey`）**：Windows 接入 `RegisterHotKey`，macOS 接入 `CGEventTap` / Carbon 快捷键，Linux 接入 X11 `XGrabKey` 与 Wayland `org.freedesktop.portal.GlobalShortcuts`。
+### P2 — 系统级桌面能力（零 LGPL，Windows & Linux 已完成）
+- [x] **原生系统托盘（`app-desktop::tray`）**：Windows 接入 Win32 `Shell_NotifyIconW`（内存生成 16×16 图标与原生右键菜单），Linux 接入纯 Rust D-Bus `org.kde.StatusNotifierItem`（`zbus`，零 GTK/LGPL）；macOS 保留 `NSStatusBar` 扩展位。
+- [x] **原生全局热键（`app-desktop::hotkey`）**：Windows 接入 Win32 `RegisterHotKey` / `WM_HOTKEY` 后台线程，Linux 接入纯 Rust X11 `XGrabKey`（`x11rb`）；macOS / Wayland Portal 保留扩展位。
 
 ### P3 — OCR 引擎与结构化导出增强
 - [ ] **真实 OCR 后端接入（`core-ocr`）**：基于 `OcrEngine` Trait 接入本地推理（如 `ort` / `candle` 运行 PaddleOCR、表格结构识别与公式识别模型）或可选的平台原生 OCR（macOS Vision / Windows.Media.Ocr）。
 - [ ] **表格/公式预览与二次校对 UI（`app-desktop` + `core-export`）**：在主窗口增加可编辑表格网格与公式实时预览，支持导出 Word 兼容 MathML、`.xlsx` 多工作表及自定义导出模板。
+- [ ] **macOS 原生托盘/热键与 Wayland GlobalShortcuts Portal**：补齐 macOS `NSStatusBar` / `CGEventTap` 与 Wayland `org.freedesktop.portal.GlobalShortcuts`。
 - [ ] **CI 流水线**：配置 GitHub Actions 在 Linux / macOS / Windows 上自动执行 `cargo check`、`cargo test`、`cargo clippy`、`cargo deny check` 与多平台 Release 打包。

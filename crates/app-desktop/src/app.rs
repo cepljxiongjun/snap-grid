@@ -10,10 +10,10 @@ use core_ocr::{OcrMode, OcrOptions};
 use egui::{ColorImage, TextureHandle, TextureOptions, Vec2};
 use tracing::info;
 
-use crate::hotkey::{HotkeyAction, HotkeyManager, PlaceholderHotkeyManager};
+use crate::hotkey::{HotkeyAction, HotkeyManager, create_platform_hotkeys};
 use crate::overlay::{OverlayOutcome, OverlaySession};
 use crate::pin::{PinAction, PinManager};
-use crate::tray::{PlaceholderTrayHost, TrayAction, TrayHost};
+use crate::tray::{TrayAction, TrayHost, create_platform_tray};
 use crate::worker::{BackgroundWorker, WorkerCommand, WorkerEvent};
 
 /// Main `eframe` application state for `snap-grid`.
@@ -36,11 +36,17 @@ pub struct SnapGridApp {
 impl SnapGridApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let worker = BackgroundWorker::spawn(cc.egui_ctx.clone());
-        let tray: Box<dyn TrayHost> = Box::new(PlaceholderTrayHost::initialize());
-        let hotkeys: Box<dyn HotkeyManager> = Box::new(PlaceholderHotkeyManager::with_defaults());
+        let tray = create_platform_tray(cc.egui_ctx.clone());
+        let hotkeys = create_platform_hotkeys(cc.egui_ctx.clone());
 
         // Automatically query connected displays on startup.
         worker.send(WorkerCommand::ListMonitors);
+
+        let status_line = format!(
+            "Ready | Tray: {} | Hotkeys: {}",
+            tray.backend_name(),
+            hotkeys.backend_name()
+        );
 
         Self {
             worker,
@@ -55,8 +61,7 @@ impl SnapGridApp {
             annotations: AnnotationStack::new(),
             overlay_session: OverlaySession::new(),
             pin_manager: PinManager::new(),
-            status_line: "Ready (pure Rust egui-wgpu + xcap + arboard + crossbeam-channel)"
-                .to_owned(),
+            status_line,
         }
     }
 
@@ -149,7 +154,9 @@ impl SnapGridApp {
                     self.worker.send(WorkerCommand::CaptureAllForOverlay);
                 }
                 TrayAction::ToggleMainWindow => {
-                    self.status_line = "Tray requested ToggleMainWindow".to_owned();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    self.status_line = "Restored SnapGrid main window from tray".to_owned();
                 }
                 TrayAction::OpenSettings => {
                     self.status_line = "Tray requested OpenSettings".to_owned();
@@ -337,14 +344,21 @@ impl eframe::App for SnapGridApp {
                 ui.label(format!("Status: {}", self.status_line));
                 ui.separator();
                 ui.label(format!(
-                    "Overlay: {} | Pins: {} | Tray: {}",
+                    "Overlay: {} | Pins: {} | Tray: {} ({}) | Hotkeys: {} ({})",
                     if self.overlay_session.is_active() {
                         "active"
                     } else {
                         "idle"
                     },
                     self.pin_manager.count(),
-                    self.tray.is_active()
+                    self.tray.backend_name(),
+                    if self.tray.is_active() { "on" } else { "off" },
+                    self.hotkeys.backend_name(),
+                    if self.hotkeys.is_native_active() {
+                        "on"
+                    } else {
+                        "sim"
+                    }
                 ));
             });
         });

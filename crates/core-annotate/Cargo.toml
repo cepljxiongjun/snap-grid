@@ -8,6 +8,7 @@ repository.workspace = true
 description = "Vector annotation command stack, undo/redo history, and tiny-skia rasterizer"
 
 [dependencies]
+ab_glyph.workspace = true
 core-models.workspace = true
 serde.workspace = true
 thiserror.workspace = true

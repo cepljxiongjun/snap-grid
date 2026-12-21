@@ -1,9 +1,14 @@
 //! Fullscreen frozen multi-monitor capture overlay with HiDPI-accurate selection,
 //! 8-direction resize handles, keyboard pixel nudging, live pixel magnifier loupe,
-//! coordinate/RGB/size HUD, and floating action toolbar.
+//! coordinate/RGB/size HUD, real-time vector annotation editing (`AnnotationStack`),
+//! and `tiny-skia` / `ab_glyph` rasterization on export.
 
+use core_annotate::{
+    AnnotationCommand, AnnotationId, AnnotationItem, AnnotationKind, AnnotationStack, StrokeStyle,
+    rasterize_annotations,
+};
 use core_capture::{DesktopSnapshot, MonitorCapture};
-use core_models::{ColorRgba, ImageRegion, MonitorDescriptor, RectU32};
+use core_models::{ColorRgba, ImageRegion, MonitorDescriptor, Point2D, RectI32, RectU32};
 use core_ocr::OcrMode;
 use egui::{
     Align2, Color32, ColorImage, Context, CornerRadius, CursorIcon, FontId, Frame, Key, Margin,
@@ -20,6 +25,26 @@ pub enum OverlayOutcome {
     Pin(ImageRegion),
     SavePng(ImageRegion),
     RunOcr { image: ImageRegion, mode: OcrMode },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OverlayTool {
+    /// Adjust selection rectangle (default).
+    Region,
+    /// Select and drag/delete existing vector annotations.
+    Select,
+    Rectangle,
+    Ellipse,
+    Arrow,
+    Freehand,
+    Mosaic,
+    Text,
+}
+
+impl OverlayTool {
+    fn is_drawing(self) -> bool {
+        !matches!(self, Self::Region | Self::Select)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,12 +94,21 @@ impl ResizeHandle {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 enum DragMode {
     None,
-    Creating { anchor: Pos2 },
-    Moving { last_pos: Pos2 },
-    Resizing { handle: ResizeHandle },
+    CreatingSelection { anchor: Pos2 },
+    MovingSelection { last_pos: Pos2 },
+    ResizingSelection { handle: ResizeHandle },
+    DrawingShape { anchor: Pos2, current: Pos2 },
+    DrawingFreehand { points: Vec<Point2D> },
+    MovingAnnotation { id: AnnotationId, last_pos: Pos2, total_dx: f32, total_dy: f32 },
+}
+
+struct PendingTextInput {
+    origin: Pos2,
+    buffer: String,
+    just_opened: bool,
 }
 
 struct MonitorOverlay {
@@ -83,6 +117,13 @@ struct MonitorOverlay {
     texture: Option<TextureHandle>,
     selection: Option<Rect>,
     drag_mode: DragMode,
+    tool: OverlayTool,
+    active_color: ColorRgba,
+    stroke_width: f32,
+    font_size: f32,
+    annotations: AnnotationStack,
+    selected_annotation: Option<AnnotationId>,
+    pending_text: Option<PendingTextInput>,
 }
 
 impl MonitorOverlay {
@@ -93,6 +134,13 @@ impl MonitorOverlay {
             texture: None,
             selection: None,
             drag_mode: DragMode::None,
+            tool: OverlayTool::Region,
+            active_color: ColorRgba::RED,
+            stroke_width: 3.0,
+            font_size: 20.0,
+            annotations: AnnotationStack::new(),
+            selected_annotation: None,
+            pending_text: None,
         }
     }
 
@@ -133,13 +181,113 @@ impl MonitorOverlay {
         RectU32::new(x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0))
     }
 
-    fn crop_selection(&self, viewport_rect: Rect) -> Option<ImageRegion> {
+    /// Crops the selected region and bakes all vector annotations onto the physical RGBA8 buffer.
+    fn crop_and_bake_selection(&self, viewport_rect: Rect) -> Option<ImageRegion> {
         let sel = self.selection?;
         let phys = self.selection_to_physical(sel, viewport_rect);
         if phys.is_empty() {
             return None;
         }
-        self.image.crop(phys).ok()
+        let cropped = self.image.crop(phys).ok()?;
+        let items = self.annotations.items();
+        if items.is_empty() {
+            return Some(cropped);
+        }
+
+        let scale_x = phys.width as f32 / sel.width().max(1.0);
+        let scale_y = phys.height as f32 / sel.height().max(1.0);
+        let mapped: Vec<AnnotationItem> = items
+            .iter()
+            .map(|item| {
+                AnnotationItem::new(
+                    item.id,
+                    item.kind
+                        .transform_to_crop(sel.min.x, sel.min.y, scale_x, scale_y),
+                )
+            })
+            .collect();
+
+        Some(rasterize_annotations(&cropped, &mapped).unwrap_or(cropped))
+    }
+
+    fn current_stroke(&self) -> StrokeStyle {
+        StrokeStyle {
+            color: self.active_color,
+            width: self.stroke_width,
+        }
+    }
+
+    fn build_shape_kind(&self, anchor: Pos2, current: Pos2) -> Option<AnnotationKind> {
+        let rect = Rect::from_two_pos(anchor, current);
+        let bounds = RectI32::new(
+            rect.min.x.round() as i32,
+            rect.min.y.round() as i32,
+            rect.width().round().max(0.0) as u32,
+            rect.height().round().max(0.0) as u32,
+        );
+        match self.tool {
+            OverlayTool::Rectangle => {
+                if rect.width() >= 2.0 && rect.height() >= 2.0 {
+                    Some(AnnotationKind::Rectangle {
+                        bounds,
+                        stroke: self.current_stroke(),
+                    })
+                } else {
+                    None
+                }
+            }
+            OverlayTool::Ellipse => {
+                if rect.width() >= 2.0 && rect.height() >= 2.0 {
+                    Some(AnnotationKind::Ellipse {
+                        bounds,
+                        stroke: self.current_stroke(),
+                    })
+                } else {
+                    None
+                }
+            }
+            OverlayTool::Arrow => {
+                if anchor.distance(current) >= 4.0 {
+                    Some(AnnotationKind::Arrow {
+                        start: Point2D::new(anchor.x, anchor.y),
+                        end: Point2D::new(current.x, current.y),
+                        stroke: self.current_stroke(),
+                        head_length: (self.stroke_width * 4.5).max(12.0),
+                    })
+                } else {
+                    None
+                }
+            }
+            OverlayTool::Mosaic => {
+                if rect.width() >= 4.0 && rect.height() >= 4.0 {
+                    Some(AnnotationKind::Mosaic {
+                        bounds,
+                        block_size: 12,
+                    })
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn commit_pending_text(&mut self) {
+        if let Some(pending) = self.pending_text.take() {
+            let trimmed = pending.buffer.trim();
+            if !trimmed.is_empty() {
+                let id = self.annotations.allocate_id();
+                self.annotations.execute(AnnotationCommand::Add(AnnotationItem::new(
+                    id,
+                    AnnotationKind::Text {
+                        origin: Point2D::new(pending.origin.x, pending.origin.y),
+                        content: trimmed.to_owned(),
+                        color: self.active_color,
+                        font_size: self.font_size,
+                    },
+                )));
+            }
+        }
     }
 }
 
@@ -183,12 +331,12 @@ impl OverlaySession {
                 rgba.extend_from_slice(&[r, g, b, 255]);
             }
         }
-        let image = ImageRegion::from_rgba(w, h, rgba, Some(core_models::RectI32::new(80, 80, w, h)), 1.0)
+        let image = ImageRegion::from_rgba(w, h, rgba, Some(RectI32::new(80, 80, w, h)), 1.0)
             .expect("valid synthetic overlay buffer");
         let monitor = MonitorDescriptor {
             id: 0,
             name: "Demo Canvas".to_owned(),
-            bounds: core_models::RectI32::new(80, 80, w, h),
+            bounds: RectI32::new(80, 80, w, h),
             scale_factor: 1.0,
             is_primary: true,
         };
@@ -231,9 +379,43 @@ impl OverlaySession {
 
             ctx.show_viewport_immediate(viewport_id, builder, |ui, _class| {
                 let vp_ctx = ui.ctx().clone();
-                if ui.input(|i| i.viewport().close_requested() || i.key_pressed(Key::Escape)) {
+                if ui.input(|i| i.viewport().close_requested()) {
                     outcome = OverlayOutcome::Cancelled;
                     return;
+                }
+
+                // Esc first cancels active text input, then switches drawing tool back to Region,
+                // and finally cancels the overlay.
+                if ui.input(|i| i.key_pressed(Key::Escape)) {
+                    if overlay.pending_text.is_some() {
+                        overlay.pending_text = None;
+                    } else if overlay.tool != OverlayTool::Region {
+                        overlay.tool = OverlayTool::Region;
+                        overlay.selected_annotation = None;
+                    } else {
+                        outcome = OverlayOutcome::Cancelled;
+                        return;
+                    }
+                }
+
+                // Keyboard Undo / Redo (Ctrl+Z, Ctrl+Shift+Z, Ctrl+Y) and Delete selected item.
+                let editing_text = overlay.pending_text.is_some();
+                if !editing_text {
+                    let (ctrl, shift) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
+                    if ctrl && shift && ui.input(|i| i.key_pressed(Key::Z)) {
+                        overlay.annotations.redo();
+                    } else if ctrl && ui.input(|i| i.key_pressed(Key::Y)) {
+                        overlay.annotations.redo();
+                    } else if ctrl && ui.input(|i| i.key_pressed(Key::Z)) {
+                        overlay.annotations.undo();
+                    }
+
+                    if let Some(sel_id) = overlay.selected_annotation
+                        && ui.input(|i| i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace))
+                    {
+                        overlay.annotations.execute(AnnotationCommand::Remove(sel_id));
+                        overlay.selected_annotation = None;
+                    }
                 }
 
                 let frame = Frame::NONE.fill(Color32::TRANSPARENT).inner_margin(Margin::ZERO);
@@ -249,126 +431,91 @@ impl OverlaySession {
                         Color32::WHITE,
                     );
 
-                    // Allocate full-viewport interaction surface (excluding toolbar area later).
                     let response = ui.allocate_rect(full_rect, Sense::click_and_drag());
                     let pointer_pos = ui.input(|i| i.pointer.hover_pos());
 
-                    // Handle keyboard nudging & shortcuts when a selection exists.
-                    if let Some(sel) = overlay.selection {
-                        let step = if ui.input(|i| i.modifiers.shift) {
-                            10.0
-                        } else {
-                            1.0
-                        };
-                        let mut delta = Vec2::ZERO;
-                        if ui.input(|i| i.key_pressed(Key::ArrowLeft)) {
-                            delta.x -= step;
-                        }
-                        if ui.input(|i| i.key_pressed(Key::ArrowRight)) {
-                            delta.x += step;
-                        }
-                        if ui.input(|i| i.key_pressed(Key::ArrowUp)) {
-                            delta.y -= step;
-                        }
-                        if ui.input(|i| i.key_pressed(Key::ArrowDown)) {
-                            delta.y += step;
-                        }
-                        if delta != Vec2::ZERO {
-                            overlay.selection = Some(clamp_moved_rect(sel, delta, full_rect));
+                    // Keyboard nudging & confirm shortcuts when not editing inline text.
+                    if !editing_text && let Some(sel) = overlay.selection {
+                        if overlay.tool == OverlayTool::Region {
+                            let step = if ui.input(|i| i.modifiers.shift) {
+                                10.0
+                            } else {
+                                1.0
+                            };
+                            let mut delta = Vec2::ZERO;
+                            if ui.input(|i| i.key_pressed(Key::ArrowLeft)) {
+                                delta.x -= step;
+                            }
+                            if ui.input(|i| i.key_pressed(Key::ArrowRight)) {
+                                delta.x += step;
+                            }
+                            if ui.input(|i| i.key_pressed(Key::ArrowUp)) {
+                                delta.y -= step;
+                            }
+                            if ui.input(|i| i.key_pressed(Key::ArrowDown)) {
+                                delta.y += step;
+                            }
+                            if delta != Vec2::ZERO {
+                                overlay.selection = Some(clamp_moved_rect(sel, delta, full_rect));
+                            }
                         }
 
                         if ui.input(|i| i.key_pressed(Key::Enter))
-                            && let Some(cropped) = overlay.crop_selection(full_rect)
+                            && let Some(baked) = overlay.crop_and_bake_selection(full_rect)
                         {
-                            outcome = OverlayOutcome::Copy(cropped);
+                            outcome = OverlayOutcome::Copy(baked);
                             return;
                         }
                         if ui.input(|i| i.key_pressed(Key::P))
-                            && let Some(cropped) = overlay.crop_selection(full_rect)
+                            && !overlay.tool.is_drawing()
+                            && let Some(baked) = overlay.crop_and_bake_selection(full_rect)
                         {
-                            outcome = OverlayOutcome::Pin(cropped);
+                            outcome = OverlayOutcome::Pin(baked);
                             return;
                         }
                     }
 
-                    // Pointer hover cursor & drag state transitions.
-                    let hovered_handle = pointer_pos.and_then(|pos| {
-                        overlay.selection.and_then(|sel| hit_test_handle(sel, pos))
-                    });
+                    // Pointer cursor styling.
+                    update_overlay_cursor(ui, overlay, pointer_pos);
 
-                    if let Some(handle) = hovered_handle {
-                        ui.ctx().set_cursor_icon(handle.cursor_icon());
-                    } else if let (Some(sel), Some(pos)) = (overlay.selection, pointer_pos) {
-                        if sel.contains(pos) {
-                            ui.ctx().set_cursor_icon(CursorIcon::Grab);
-                        } else {
-                            ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
-                        }
-                    } else {
-                        ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
-                    }
-
-                    if response.drag_started()
-                        && let Some(origin) = response.interact_pointer_pos()
+                    // Click handling for Text tool & Select tool.
+                    if response.clicked()
+                        && let Some(click_pos) = response.interact_pointer_pos()
                     {
-                        if let Some(sel) = overlay.selection {
-                            if let Some(handle) = hit_test_handle(sel, origin) {
-                                overlay.drag_mode = DragMode::Resizing { handle };
-                            } else if sel.contains(origin) {
-                                overlay.drag_mode = DragMode::Moving { last_pos: origin };
-                            } else {
-                                overlay.drag_mode = DragMode::Creating { anchor: origin };
-                                overlay.selection = Some(Rect::from_two_pos(origin, origin));
-                            }
-                        } else {
-                            overlay.drag_mode = DragMode::Creating { anchor: origin };
-                            overlay.selection = Some(Rect::from_two_pos(origin, origin));
-                        }
-                    }
-
-                    if response.dragged()
-                        && let Some(current) = response.interact_pointer_pos()
-                    {
-                        let clamped = clamp_pos(current, full_rect);
-                        match overlay.drag_mode {
-                            DragMode::Creating { anchor } => {
-                                overlay.selection =
-                                    Some(Rect::from_two_pos(clamp_pos(anchor, full_rect), clamped));
-                            }
-                            DragMode::Moving { last_pos } => {
-                                if let Some(sel) = overlay.selection {
-                                    let delta = clamped - last_pos;
-                                    overlay.selection =
-                                        Some(clamp_moved_rect(sel, delta, full_rect));
-                                }
-                                overlay.drag_mode = DragMode::Moving { last_pos: clamped };
-                            }
-                            DragMode::Resizing { handle } => {
-                                if let Some(sel) = overlay.selection {
-                                    overlay.selection =
-                                        Some(apply_resize_handle(sel, handle, clamped, full_rect));
-                                }
-                            }
-                            DragMode::None => {}
-                        }
-                    }
-
-                    if response.drag_stopped() {
-                        overlay.drag_mode = DragMode::None;
-                        if let Some(sel) = overlay.selection
-                            && (sel.width() < 2.0 || sel.height() < 2.0)
+                        if overlay.tool == OverlayTool::Text
+                            && overlay.selection.is_some_and(|s| s.contains(click_pos))
                         {
-                            overlay.selection = None;
+                            overlay.commit_pending_text();
+                            overlay.pending_text = Some(PendingTextInput {
+                                origin: click_pos,
+                                buffer: String::new(),
+                                just_opened: true,
+                            });
+                        } else if overlay.tool == OverlayTool::Select {
+                            let hit = overlay
+                                .annotations
+                                .items()
+                                .iter()
+                                .rev()
+                                .find(|item| {
+                                    item.kind.hit_test(Point2D::new(click_pos.x, click_pos.y), 6.0)
+                                })
+                                .map(|item| item.id);
+                            overlay.selected_annotation = hit;
                         }
                     }
 
-                    // Double-clicking inside selection copies immediately.
+                    // Drag state machine (Region selection vs Vector drawing vs Annotation dragging).
+                    handle_overlay_drag(&response, overlay, full_rect);
+
+                    // Double-clicking inside selection in Region mode copies immediately.
                     if response.double_clicked()
+                        && overlay.tool == OverlayTool::Region
                         && let Some(pos) = response.interact_pointer_pos()
                         && overlay.selection.is_some_and(|s| s.contains(pos))
-                        && let Some(cropped) = overlay.crop_selection(full_rect)
+                        && let Some(baked) = overlay.crop_and_bake_selection(full_rect)
                     {
-                        outcome = OverlayOutcome::Copy(cropped);
+                        outcome = OverlayOutcome::Copy(baked);
                         return;
                     }
 
@@ -377,15 +524,68 @@ impl OverlaySession {
                     let scrim = Color32::from_rgba_unmultiplied(8, 12, 24, 135);
                     if let Some(sel) = overlay.selection {
                         paint_scrim_around(painter, full_rect, sel, scrim);
+
+                        // Render live vector annotations clipped to the selection region.
+                        let clipped = painter.with_clip_rect(sel);
+                        let moving_offset = match overlay.drag_mode {
+                            DragMode::MovingAnnotation {
+                                id,
+                                total_dx,
+                                total_dy,
+                                ..
+                            } => Some((id, total_dx, total_dy)),
+                            _ => None,
+                        };
+                        for item in overlay.annotations.items() {
+                            let mut preview_kind = item.kind.clone();
+                            if let Some((drag_id, dx, dy)) = moving_offset
+                                && drag_id == item.id
+                            {
+                                preview_kind.translate(dx, dy);
+                            }
+                            paint_annotation_preview(&clipped, &preview_kind);
+                            if overlay.selected_annotation == Some(item.id) {
+                                let (x0, y0, x1, y1) = preview_kind.bounding_box();
+                                let bbox = Rect::from_min_max(
+                                    Pos2::new(x0 - 4.0, y0 - 4.0),
+                                    Pos2::new(x1 + 4.0, y1 + 4.0),
+                                );
+                                clipped.rect_stroke(
+                                    bbox,
+                                    CornerRadius::same(2),
+                                    Stroke::new(1.5, Color32::from_rgb(56, 189, 248)),
+                                    StrokeKind::Outside,
+                                );
+                            }
+                        }
+
+                        // Render in-progress vector stroke/shape preview while dragging.
+                        match &overlay.drag_mode {
+                            DragMode::DrawingShape { anchor, current } => {
+                                if let Some(kind) = overlay.build_shape_kind(*anchor, *current) {
+                                    paint_annotation_preview(&clipped, &kind);
+                                }
+                            }
+                            DragMode::DrawingFreehand { points } => {
+                                let preview = AnnotationKind::Freehand {
+                                    points: points.clone(),
+                                    stroke: overlay.current_stroke(),
+                                };
+                                paint_annotation_preview(&clipped, &preview);
+                            }
+                            _ => {}
+                        }
+
                         painter.rect_stroke(
                             sel,
                             CornerRadius::ZERO,
                             Stroke::new(1.5, Color32::from_rgb(56, 189, 248)),
                             StrokeKind::Outside,
                         );
-                        paint_resize_handles(painter, sel);
+                        if overlay.tool == OverlayTool::Region {
+                            paint_resize_handles(painter, sel);
+                        }
 
-                        // Physical pixel dimension badge above selection top-left.
                         let phys = overlay.selection_to_physical(sel, full_rect);
                         paint_size_badge(painter, sel, full_rect, phys);
                     } else {
@@ -405,23 +605,25 @@ impl OverlaySession {
                         );
                     }
 
-                    // Paint floating pixel magnifier & RGB/coordinate HUD near cursor.
+                    // Inline floating text input editor when placing a Text annotation.
+                    show_pending_text_editor(ui, overlay);
+
+                    // Floating pixel magnifier & RGB/coordinate HUD while selecting/resizing.
                     let show_magnifier = matches!(
                         overlay.drag_mode,
-                        DragMode::Creating { .. } | DragMode::Resizing { .. }
+                        DragMode::CreatingSelection { .. } | DragMode::ResizingSelection { .. }
                     ) || overlay.selection.is_none();
                     if show_magnifier && let Some(pos) = pointer_pos {
-                        paint_magnifier_hud(painter, overlay, full_rect, pos);
+                        paint_magnifier_hud(ui.painter(), overlay, full_rect, pos);
                     }
 
-                    // Floating action toolbar anchored below (or above) the finished selection.
+                    // Floating two-row annotation + action toolbar anchored to the selection.
                     if matches!(overlay.drag_mode, DragMode::None)
                         && let Some(sel) = overlay.selection
                         && sel.width() >= 4.0
                         && sel.height() >= 4.0
                     {
-                        let toolbar_outcome =
-                            show_selection_toolbar(ui, overlay, sel, full_rect);
+                        let toolbar_outcome = show_selection_toolbar(ui, overlay, sel, full_rect);
                         if !matches!(toolbar_outcome, OverlayOutcome::None) {
                             outcome = toolbar_outcome;
                         }
@@ -434,6 +636,372 @@ impl OverlaySession {
             self.close();
         }
         outcome
+    }
+}
+
+fn update_overlay_cursor(ui: &egui::Ui, overlay: &MonitorOverlay, pointer_pos: Option<Pos2>) {
+    match overlay.tool {
+        OverlayTool::Region => {
+            let hovered_handle = pointer_pos
+                .and_then(|pos| overlay.selection.and_then(|sel| hit_test_handle(sel, pos)));
+            if let Some(handle) = hovered_handle {
+                ui.ctx().set_cursor_icon(handle.cursor_icon());
+            } else if let (Some(sel), Some(pos)) = (overlay.selection, pointer_pos) {
+                if sel.contains(pos) {
+                    ui.ctx().set_cursor_icon(CursorIcon::Grab);
+                } else {
+                    ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+                }
+            } else {
+                ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+            }
+        }
+        OverlayTool::Select => ui.ctx().set_cursor_icon(CursorIcon::Default),
+        OverlayTool::Text => ui.ctx().set_cursor_icon(CursorIcon::Text),
+        _ => ui.ctx().set_cursor_icon(CursorIcon::Crosshair),
+    }
+}
+
+fn handle_overlay_drag(
+    response: &egui::Response,
+    overlay: &mut MonitorOverlay,
+    full_rect: Rect,
+) {
+    if response.drag_started()
+        && let Some(origin) = response.interact_pointer_pos()
+    {
+        overlay.commit_pending_text();
+        match overlay.tool {
+            OverlayTool::Region => {
+                if let Some(sel) = overlay.selection {
+                    if let Some(handle) = hit_test_handle(sel, origin) {
+                        overlay.drag_mode = DragMode::ResizingSelection { handle };
+                    } else if sel.contains(origin) {
+                        overlay.drag_mode = DragMode::MovingSelection { last_pos: origin };
+                    } else {
+                        overlay.drag_mode = DragMode::CreatingSelection { anchor: origin };
+                        overlay.selection = Some(Rect::from_two_pos(origin, origin));
+                    }
+                } else {
+                    overlay.drag_mode = DragMode::CreatingSelection { anchor: origin };
+                    overlay.selection = Some(Rect::from_two_pos(origin, origin));
+                }
+            }
+            OverlayTool::Select => {
+                let hit = overlay
+                    .annotations
+                    .items()
+                    .iter()
+                    .rev()
+                    .find(|item| item.kind.hit_test(Point2D::new(origin.x, origin.y), 6.0))
+                    .map(|item| item.id);
+                overlay.selected_annotation = hit;
+                if let Some(id) = hit {
+                    overlay.drag_mode = DragMode::MovingAnnotation {
+                        id,
+                        last_pos: origin,
+                        total_dx: 0.0,
+                        total_dy: 0.0,
+                    };
+                }
+            }
+            OverlayTool::Freehand => {
+                if overlay.selection.is_some_and(|s| s.contains(origin)) {
+                    overlay.drag_mode = DragMode::DrawingFreehand {
+                        points: vec![Point2D::new(origin.x, origin.y)],
+                    };
+                }
+            }
+            OverlayTool::Rectangle
+            | OverlayTool::Ellipse
+            | OverlayTool::Arrow
+            | OverlayTool::Mosaic => {
+                if overlay.selection.is_some_and(|s| s.contains(origin)) {
+                    overlay.drag_mode = DragMode::DrawingShape {
+                        anchor: origin,
+                        current: origin,
+                    };
+                }
+            }
+            OverlayTool::Text => {}
+        }
+    }
+
+    if response.dragged()
+        && let Some(current) = response.interact_pointer_pos()
+    {
+        let clamped = clamp_pos(current, full_rect);
+        match &mut overlay.drag_mode {
+            DragMode::CreatingSelection { anchor } => {
+                overlay.selection =
+                    Some(Rect::from_two_pos(clamp_pos(*anchor, full_rect), clamped));
+            }
+            DragMode::MovingSelection { last_pos } => {
+                if let Some(sel) = overlay.selection {
+                    let delta = clamped - *last_pos;
+                    overlay.selection = Some(clamp_moved_rect(sel, delta, full_rect));
+                }
+                *last_pos = clamped;
+            }
+            DragMode::ResizingSelection { handle } => {
+                let handle = *handle;
+                if let Some(sel) = overlay.selection {
+                    overlay.selection = Some(apply_resize_handle(sel, handle, clamped, full_rect));
+                }
+            }
+            DragMode::DrawingShape { current: cur, .. } => {
+                let target = overlay
+                    .selection
+                    .map(|sel| clamp_pos(clamped, sel))
+                    .unwrap_or(clamped);
+                *cur = target;
+            }
+            DragMode::DrawingFreehand { points } => {
+                let target = overlay
+                    .selection
+                    .map(|sel| clamp_pos(clamped, sel))
+                    .unwrap_or(clamped);
+                let next = Point2D::new(target.x, target.y);
+                let push = points
+                    .last()
+                    .is_none_or(|p| ((p.x - next.x).hypot(p.y - next.y)) >= 2.0);
+                if push {
+                    points.push(next);
+                }
+            }
+            DragMode::MovingAnnotation {
+                id,
+                last_pos,
+                total_dx,
+                total_dy,
+            } => {
+                let delta = clamped - *last_pos;
+                *last_pos = clamped;
+                *total_dx += delta.x;
+                *total_dy += delta.y;
+                // Live preview move is committed as a single reversible Move command on drag_stopped.
+                // To show live feedback without flooding undo history, we update the item visually
+                // by pushing a temporary undoable step only at stop; here we translate via Replace on stop.
+                let _ = id;
+            }
+            DragMode::None => {}
+        }
+    }
+
+    if response.drag_stopped() {
+        let finished = std::mem::replace(&mut overlay.drag_mode, DragMode::None);
+        match finished {
+            DragMode::CreatingSelection { .. } | DragMode::ResizingSelection { .. } => {
+                if let Some(sel) = overlay.selection
+                    && (sel.width() < 2.0 || sel.height() < 2.0)
+                {
+                    overlay.selection = None;
+                }
+            }
+            DragMode::DrawingShape { anchor, current } => {
+                if let Some(kind) = overlay.build_shape_kind(anchor, current) {
+                    let id = overlay.annotations.allocate_id();
+                    overlay
+                        .annotations
+                        .execute(AnnotationCommand::Add(AnnotationItem::new(id, kind)));
+                }
+            }
+            DragMode::DrawingFreehand { points } => {
+                if points.len() >= 2 {
+                    let id = overlay.annotations.allocate_id();
+                    let stroke = overlay.current_stroke();
+                    overlay.annotations.execute(AnnotationCommand::Add(
+                        AnnotationItem::new(id, AnnotationKind::Freehand { points, stroke }),
+                    ));
+                }
+            }
+            DragMode::MovingAnnotation {
+                id,
+                total_dx,
+                total_dy,
+                ..
+            } => {
+                if total_dx.abs() >= 1.0 || total_dy.abs() >= 1.0 {
+                    overlay.annotations.execute(AnnotationCommand::Move {
+                        id,
+                        dx: total_dx,
+                        dy: total_dy,
+                    });
+                }
+            }
+            DragMode::MovingSelection { .. } | DragMode::None => {}
+        }
+    }
+}
+
+fn show_pending_text_editor(ui: &mut egui::Ui, overlay: &mut MonitorOverlay) {
+    let Some(origin) = overlay.pending_text.as_ref().map(|p| p.origin) else {
+        return;
+    };
+
+    let mut commit = false;
+    let mut cancel = false;
+
+    egui::Area::new(egui::Id::unique(("overlay_text_input", overlay.monitor.id)))
+        .fixed_pos(origin)
+        .order(egui::Order::Foreground)
+        .show(ui.ctx(), |ui| {
+            Frame::NONE
+                .fill(Color32::from_rgba_unmultiplied(15, 23, 42, 235))
+                .stroke(Stroke::new(1.0, Color32::from_rgb(56, 189, 248)))
+                .corner_radius(CornerRadius::same(4))
+                .inner_margin(Margin::same(4))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        if let Some(pending) = overlay.pending_text.as_mut() {
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut pending.buffer)
+                                    .hint_text("Type annotation...")
+                                    .desired_width(180.0),
+                            );
+                            if pending.just_opened {
+                                resp.request_focus();
+                                pending.just_opened = false;
+                            }
+                            if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                                commit = true;
+                            }
+                        }
+                        if ui.small_button("✓").clicked() {
+                            commit = true;
+                        }
+                        if ui.small_button("✕").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+        });
+
+    if commit {
+        overlay.commit_pending_text();
+    } else if cancel {
+        overlay.pending_text = None;
+    }
+}
+
+fn to_egui_color(c: ColorRgba) -> Color32 {
+    Color32::from_rgba_unmultiplied(c.r, c.g, c.b, c.a)
+}
+
+fn paint_annotation_preview(painter: &egui::Painter, kind: &AnnotationKind) {
+    match kind {
+        AnnotationKind::Rectangle { bounds, stroke } => {
+            let rect = Rect::from_min_size(
+                Pos2::new(bounds.x as f32, bounds.y as f32),
+                Vec2::new(bounds.width as f32, bounds.height as f32),
+            );
+            painter.rect_stroke(
+                rect,
+                CornerRadius::ZERO,
+                Stroke::new(stroke.width, to_egui_color(stroke.color)),
+                StrokeKind::Middle,
+            );
+        }
+        AnnotationKind::Ellipse { bounds, stroke } => {
+            let cx = bounds.x as f32 + bounds.width as f32 * 0.5;
+            let cy = bounds.y as f32 + bounds.height as f32 * 0.5;
+            let rx = (bounds.width as f32 * 0.5).max(1.0);
+            let ry = (bounds.height as f32 * 0.5).max(1.0);
+            let segments = 48;
+            let pts: Vec<Pos2> = (0..=segments)
+                .map(|i| {
+                    let theta = (i as f32 / segments as f32) * std::f32::consts::TAU;
+                    Pos2::new(cx + rx * theta.cos(), cy + ry * theta.sin())
+                })
+                .collect();
+            painter.add(egui::Shape::line(
+                pts,
+                Stroke::new(stroke.width, to_egui_color(stroke.color)),
+            ));
+        }
+        AnnotationKind::Arrow {
+            start,
+            end,
+            stroke,
+            head_length,
+        } => {
+            let s = Pos2::new(start.x, start.y);
+            let e = Pos2::new(end.x, end.y);
+            let egui_stroke = Stroke::new(stroke.width, to_egui_color(stroke.color));
+            painter.line_segment([s, e], egui_stroke);
+
+            let angle = (end.y - start.y).atan2(end.x - start.x);
+            let wing = 0.45_f32;
+            let len = head_length.max(8.0);
+            let left = Pos2::new(
+                end.x - len * (angle - wing).cos(),
+                end.y - len * (angle - wing).sin(),
+            );
+            let right = Pos2::new(
+                end.x - len * (angle + wing).cos(),
+                end.y - len * (angle + wing).sin(),
+            );
+            painter.line_segment([left, e], egui_stroke);
+            painter.line_segment([right, e], egui_stroke);
+        }
+        AnnotationKind::Freehand { points, stroke } => {
+            if points.len() >= 2 {
+                let pts: Vec<Pos2> = points.iter().map(|p| Pos2::new(p.x, p.y)).collect();
+                painter.add(egui::Shape::line(
+                    pts,
+                    Stroke::new(stroke.width, to_egui_color(stroke.color)),
+                ));
+            }
+        }
+        AnnotationKind::Mosaic { bounds, block_size } => {
+            let rect = Rect::from_min_size(
+                Pos2::new(bounds.x as f32, bounds.y as f32),
+                Vec2::new(bounds.width as f32, bounds.height as f32),
+            );
+            let step = (*block_size as f32).max(8.0);
+            let mut y = rect.min.y;
+            let mut row = 0usize;
+            while y < rect.max.y {
+                let mut x = rect.min.x;
+                let mut col = 0usize;
+                while x < rect.max.x {
+                    let cell = Rect::from_min_max(
+                        Pos2::new(x, y),
+                        Pos2::new((x + step).min(rect.max.x), (y + step).min(rect.max.y)),
+                    );
+                    let shade = if (row + col) % 2 == 0 {
+                        Color32::from_rgba_unmultiplied(15, 23, 42, 165)
+                    } else {
+                        Color32::from_rgba_unmultiplied(148, 163, 184, 150)
+                    };
+                    painter.rect_filled(cell, CornerRadius::ZERO, shade);
+                    x += step;
+                    col += 1;
+                }
+                y += step;
+                row += 1;
+            }
+            painter.rect_stroke(
+                rect,
+                CornerRadius::ZERO,
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(248, 250, 252, 180)),
+                StrokeKind::Inside,
+            );
+        }
+        AnnotationKind::Text {
+            origin,
+            content,
+            color,
+            font_size,
+        } => {
+            painter.text(
+                Pos2::new(origin.x, origin.y),
+                Align2::LEFT_TOP,
+                content,
+                FontId::proportional((*font_size).max(8.0)),
+                to_egui_color(*color),
+            );
+        }
     }
 }
 
@@ -504,7 +1072,6 @@ fn apply_resize_handle(rect: Rect, handle: ResizeHandle, pos: Pos2, bounds: Rect
 }
 
 fn paint_scrim_around(painter: &egui::Painter, full: Rect, hole: Rect, color: Color32) {
-    // Top band
     if hole.min.y > full.min.y {
         painter.rect_filled(
             Rect::from_min_max(full.min, Pos2::new(full.max.x, hole.min.y)),
@@ -512,7 +1079,6 @@ fn paint_scrim_around(painter: &egui::Painter, full: Rect, hole: Rect, color: Co
             color,
         );
     }
-    // Bottom band
     if hole.max.y < full.max.y {
         painter.rect_filled(
             Rect::from_min_max(Pos2::new(full.min.x, hole.max.y), full.max),
@@ -520,7 +1086,6 @@ fn paint_scrim_around(painter: &egui::Painter, full: Rect, hole: Rect, color: Co
             color,
         );
     }
-    // Left band
     if hole.min.x > full.min.x {
         painter.rect_filled(
             Rect::from_min_max(
@@ -531,7 +1096,6 @@ fn paint_scrim_around(painter: &egui::Painter, full: Rect, hole: Rect, color: Co
             color,
         );
     }
-    // Right band
     if hole.max.x < full.max.x {
         painter.rect_filled(
             Rect::from_min_max(
@@ -560,7 +1124,10 @@ fn paint_resize_handles(painter: &egui::Painter, rect: Rect) {
 }
 
 fn paint_size_badge(painter: &egui::Painter, sel: Rect, full: Rect, phys: RectU32) {
-    let text = format!("{} × {} px  ({}, {})", phys.width, phys.height, phys.x, phys.y);
+    let text = format!(
+        "{} × {} px  ({}, {})",
+        phys.width, phys.height, phys.x, phys.y
+    );
     let font = FontId::monospace(12.0);
     let galley = painter.layout_no_wrap(text, font, Color32::WHITE);
     let pad = Vec2::new(8.0, 4.0);
@@ -589,7 +1156,7 @@ fn paint_magnifier_hud(
     full_rect: Rect,
     cursor_pos: Pos2,
 ) {
-    const GRID_RADIUS: i32 = 5; // 11x11 sampled pixels
+    const GRID_RADIUS: i32 = 5;
     const GRID_CELLS: i32 = GRID_RADIUS * 2 + 1;
     const CELL_PX: f32 = 10.0;
     const LOUPE_SIDE: f32 = GRID_CELLS as f32 * CELL_PX;
@@ -653,7 +1220,6 @@ fn paint_magnifier_hud(
         }
     }
 
-    // Center pixel crosshair highlight.
     let center_cell = Rect::from_min_size(
         Pos2::new(
             grid_origin.x + GRID_RADIUS as f32 * CELL_PX,
@@ -674,7 +1240,8 @@ fn paint_magnifier_hud(
         .unwrap_or(ColorRgba::BLACK);
 
     let info_top = grid_origin.y + LOUPE_SIDE + 5.0;
-    let swatch = Rect::from_min_size(Pos2::new(outer.min.x + 8.0, info_top + 2.0), Vec2::splat(12.0));
+    let swatch =
+        Rect::from_min_size(Pos2::new(outer.min.x + 8.0, info_top + 2.0), Vec2::splat(12.0));
     painter.rect_filled(
         swatch,
         CornerRadius::same(2),
@@ -705,13 +1272,13 @@ fn paint_magnifier_hud(
 
 fn show_selection_toolbar(
     ui: &mut egui::Ui,
-    overlay: &MonitorOverlay,
+    overlay: &mut MonitorOverlay,
     sel: Rect,
     full_rect: Rect,
 ) -> OverlayOutcome {
     let mut outcome = OverlayOutcome::None;
-    let toolbar_w = 430.0;
-    let toolbar_h = 36.0;
+    let toolbar_w = 560.0;
+    let toolbar_h = 68.0;
 
     let mut pos = Pos2::new(sel.max.x - toolbar_w, sel.max.y + 8.0);
     if pos.y + toolbar_h > full_rect.max.y - 6.0 {
@@ -726,42 +1293,143 @@ fn show_selection_toolbar(
         .order(egui::Order::Foreground)
         .show(ui.ctx(), |ui| {
             Frame::NONE
-                .fill(Color32::from_rgba_unmultiplied(15, 23, 42, 238))
+                .fill(Color32::from_rgba_unmultiplied(15, 23, 42, 240))
                 .stroke(Stroke::new(1.0, Color32::from_rgb(56, 189, 248)))
                 .corner_radius(CornerRadius::same(6))
-                .inner_margin(Margin::symmetric(8, 5))
+                .inner_margin(Margin::symmetric(8, 6))
                 .show(ui, |ui| {
+                    // Row 1: Vector annotation tools, palette, stroke size, undo/redo.
                     ui.horizontal(|ui| {
-                        if ui.button("Copy (Enter)").clicked()
-                            && let Some(cropped) = overlay.crop_selection(full_rect)
-                        {
-                            outcome = OverlayOutcome::Copy(cropped);
+                        let tools = [
+                            (OverlayTool::Region, "Crop"),
+                            (OverlayTool::Select, "Move"),
+                            (OverlayTool::Rectangle, "Rect"),
+                            (OverlayTool::Ellipse, "Oval"),
+                            (OverlayTool::Arrow, "Arrow"),
+                            (OverlayTool::Freehand, "Pen"),
+                            (OverlayTool::Mosaic, "Mosaic"),
+                            (OverlayTool::Text, "Text"),
+                        ];
+                        for (tool, label) in tools {
+                            let selected = overlay.tool == tool;
+                            if ui.selectable_label(selected, label).clicked() {
+                                overlay.commit_pending_text();
+                                overlay.tool = tool;
+                                if tool != OverlayTool::Select {
+                                    overlay.selected_annotation = None;
+                                }
+                            }
                         }
-                        if ui.button("Pin (P)").clicked()
-                            && let Some(cropped) = overlay.crop_selection(full_rect)
-                        {
-                            outcome = OverlayOutcome::Pin(cropped);
-                        }
-                        if ui.button("Save PNG").clicked()
-                            && let Some(cropped) = overlay.crop_selection(full_rect)
-                        {
-                            outcome = OverlayOutcome::SavePng(cropped);
-                        }
-                        if ui.button("Table OCR").clicked()
-                            && let Some(cropped) = overlay.crop_selection(full_rect)
-                        {
-                            outcome = OverlayOutcome::RunOcr {
-                                image: cropped,
-                                mode: OcrMode::Table,
+
+                        ui.separator();
+
+                        for swatch in [
+                            ColorRgba::RED,
+                            ColorRgba::YELLOW,
+                            ColorRgba::GREEN,
+                            ColorRgba::BLUE,
+                            ColorRgba::WHITE,
+                            ColorRgba::BLACK,
+                        ] {
+                            let is_active = overlay.active_color == swatch;
+                            let (rect, resp) =
+                                ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
+                            ui.painter().rect_filled(
+                                rect,
+                                CornerRadius::same(3),
+                                to_egui_color(swatch),
+                            );
+                            let border = if is_active {
+                                Stroke::new(2.0, Color32::from_rgb(56, 189, 248))
+                            } else {
+                                Stroke::new(1.0, Color32::from_rgb(100, 116, 139))
                             };
+                            ui.painter()
+                                .rect_stroke(rect, CornerRadius::same(3), border, StrokeKind::Inside);
+                            if resp.clicked() {
+                                overlay.active_color = swatch;
+                            }
                         }
-                        if ui.button("Formula OCR").clicked()
-                            && let Some(cropped) = overlay.crop_selection(full_rect)
+
+                        ui.separator();
+
+                        for (w, label) in [(2.0, "S"), (4.0, "M"), (6.0, "L")] {
+                            let active = (overlay.stroke_width - w).abs() < 0.5;
+                            if ui.selectable_label(active, label).clicked() {
+                                overlay.stroke_width = w;
+                                overlay.font_size = match label {
+                                    "S" => 15.0,
+                                    "M" => 20.0,
+                                    _ => 28.0,
+                                };
+                            }
+                        }
+                    });
+
+                    ui.add_space(4.0);
+
+                    // Row 2: Undo/Redo + Export / Copy / Pin / OCR / Cancel actions.
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(overlay.annotations.can_undo(), egui::Button::new("Undo"))
+                            .clicked()
                         {
-                            outcome = OverlayOutcome::RunOcr {
-                                image: cropped,
-                                mode: OcrMode::Formula,
-                            };
+                            overlay.annotations.undo();
+                        }
+                        if ui
+                            .add_enabled(overlay.annotations.can_redo(), egui::Button::new("Redo"))
+                            .clicked()
+                        {
+                            overlay.annotations.redo();
+                        }
+                        if ui
+                            .add_enabled(
+                                !overlay.annotations.items().is_empty(),
+                                egui::Button::new("Clear"),
+                            )
+                            .clicked()
+                        {
+                            overlay.annotations.execute(AnnotationCommand::Clear);
+                            overlay.selected_annotation = None;
+                        }
+
+                        ui.separator();
+
+                        if ui.button("Copy (Enter)").clicked() {
+                            overlay.commit_pending_text();
+                            if let Some(baked) = overlay.crop_and_bake_selection(full_rect) {
+                                outcome = OverlayOutcome::Copy(baked);
+                            }
+                        }
+                        if ui.button("Pin (P)").clicked() {
+                            overlay.commit_pending_text();
+                            if let Some(baked) = overlay.crop_and_bake_selection(full_rect) {
+                                outcome = OverlayOutcome::Pin(baked);
+                            }
+                        }
+                        if ui.button("Save PNG").clicked() {
+                            overlay.commit_pending_text();
+                            if let Some(baked) = overlay.crop_and_bake_selection(full_rect) {
+                                outcome = OverlayOutcome::SavePng(baked);
+                            }
+                        }
+                        if ui.button("Table OCR").clicked() {
+                            overlay.commit_pending_text();
+                            if let Some(baked) = overlay.crop_and_bake_selection(full_rect) {
+                                outcome = OverlayOutcome::RunOcr {
+                                    image: baked,
+                                    mode: OcrMode::Table,
+                                };
+                            }
+                        }
+                        if ui.button("Formula OCR").clicked() {
+                            overlay.commit_pending_text();
+                            if let Some(baked) = overlay.crop_and_bake_selection(full_rect) {
+                                outcome = OverlayOutcome::RunOcr {
+                                    image: baked,
+                                    mode: OcrMode::Formula,
+                                };
+                            }
                         }
                         if ui.button("Cancel").clicked() {
                             outcome = OverlayOutcome::Cancelled;
