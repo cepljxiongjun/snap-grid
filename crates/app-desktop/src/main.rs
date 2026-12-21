@@ -1,7 +1,11 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod app;
+mod clipboard;
 mod hotkey;
+mod overlay;
+mod pin;
 mod tray;
-mod viewport;
 mod worker;
 
 use app::SnapGridApp;
@@ -18,8 +22,8 @@ fn main() -> eframe::Result {
         renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default()
             .with_title("SnapGrid — Pure Rust Screenshot & OCR Workspace")
-            .with_inner_size([960.0, 620.0])
-            .with_min_inner_size([640.0, 420.0]),
+            .with_inner_size([1020.0, 680.0])
+            .with_min_inner_size([680.0, 460.0]),
         ..Default::default()
     };
 

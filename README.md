@@ -40,20 +40,21 @@ snap-grid/
 ### 各 Crate 职责详解
 
 1. **`crates/app-desktop`**（桌面宿主与交互壳层）
-   - 基于 `eframe::Renderer::Wgpu` 启动主窗口，维护纯 Rust 多视口生命周期。
-   - `worker.rs`：通过 `crossbeam-channel` 将抓屏、OCR、导出任务派发到独立后台线程，完成后通过 `egui::Context::request_repaint()` 唤醒 UI。
-   - `tray.rs`：系统托盘抽象接口（`TrayHost`）与占位实现（避免 Linux 下引入 LGPL GTK）。
-   - `hotkey.rs`：全局快捷键抽象接口（`HotkeyManager`）与占位实现。
-   - `viewport.rs`：基于 `egui` 多视口的透明无边框截屏遮罩视口（`show_capture_overlay_viewport`）与置顶贴图视口（`show_pin_viewport`）占位。
+   - 基于 `eframe::Renderer::Wgpu` 启动主窗口，维护纯 Rust 多视口生命周期，Release 模式下自动启用 `windows_subsystem = "windows"` 隐藏控制台黑框。
+   - `worker.rs`：通过 `crossbeam-channel` 将全屏冻结抓屏、剪贴板读写、PNG 保存、OCR、导出任务派发到独立后台线程，完成后通过 `egui::Context::request_repaint()` 唤醒 UI。
+   - `overlay.rs`：全屏冻结多显示器透明无边框选区视口，支持鼠标框选、8 方向手柄微调、拖拽移动、方向键逐像素微调、11×11 实时像素放大镜、RGB/Hex 与物理尺寸 HUD，以及浮动操作工具栏（复制 / 贴图 / 保存 PNG / 表格与公式 OCR）。
+   - `pin.rs`：多窗口置顶无边框贴图管理器（`PinManager`），支持左键拖拽移动、滚轮缩放（25%–400%）、`Ctrl+滚轮` 或滑块调节透明度（20%–100%）以及悬停快捷操作条。
+   - `clipboard.rs`：基于 `arboard`（MIT / Apache-2.0）实现跨平台剪贴板写入（RGBA 图像、纯文本/Markdown/LaTeX、HTML + 纯文本回退）。
+   - `tray.rs` / `hotkey.rs`：系统托盘与全局快捷键抽象接口及占位实现（避免 Linux 下引入 LGPL GTK）。
 
 2. **`crates/core-models`**（核心 IR 模型）
-   - 几何与屏幕元数据：`Point2D`、`RectI32`（支持多屏负坐标）、`RectU32`、`ColorRgba`、`MonitorDescriptor`。
-   - 图像 IR：`ImageRegion`（RGBA8 像素缓冲、虚拟桌面坐标、DPI 缩放比、安全裁剪与 `image::RgbaImage` 互转）。
+   - 几何与屏幕元数据：`Point2D`、`RectI32`（支持多屏负坐标）、`RectU32`、`ColorRgba`、`MonitorDescriptor`（含 HiDPI 逻辑/物理坐标换算与虚拟桌面联合包围盒 `virtual_desktop_bounds`）。
+   - 图像 IR：`ImageRegion`（RGBA8 像素缓冲、虚拟桌面坐标、DPI 缩放比、安全裁剪、像素采样 `sample_rgba`、PNG 编码/保存与 `image::RgbaImage` 互转）。
    - 结构化文档 IR：`TableDocument` / `TableCell`（支持合并单元格 `row_span` / `col_span`、对齐、表头标记）、`FormulaDocument`（LaTeX / MathML / Typst 与行内/块级模式）、`RecognizedDocument`。
 
 3. **`crates/core-capture`**（跨平台抓屏封装）
    - 定义 `ScreenCapturer` Trait，并提供基于 `xcap` 的 `XcapCapturer` 默认实现。
-   - 支持枚举多显示器元数据、主屏捕获、指定显示器全屏捕获与区域捕获，直接输出 `core_models::ImageRegion`。
+   - 支持枚举多显示器元数据、主屏捕获、单屏/区域捕获，以及多显示器混合 DPI 同步快照 `capture_all_monitors()`（返回 `DesktopSnapshot`）。
 
 4. **`crates/core-annotate`**（矢量标注引擎）
    - `shape.rs`：定义矩形、椭圆、箭头、手绘路径、马赛克、文本等非破坏性矢量图元（`AnnotationKind`）。
@@ -70,7 +71,7 @@ snap-grid/
 
 ---
 
-## 本地构建与校验
+## 本地构建与打包
 
 ### 系统依赖（Linux）
 
@@ -96,17 +97,32 @@ cargo test --workspace
 cargo deny check
 ```
 
+### 打包 Windows 版本（x86_64）
+
+在 Windows 原生环境：
+```powershell
+cargo build --release -p app-desktop
+# 输出位于 target\release\snap-grid.exe
+```
+
+在 Linux 交叉编译打包 Windows 便携版（`x86_64-pc-windows-gnu`）：
+```bash
+rustup target add x86_64-pc-windows-gnu
+sudo apt-get install -y mingw-w64 zip
+cargo build --release --target x86_64-pc-windows-gnu -p app-desktop
+```
+
 ---
 
-## 下一步 TODO
+## 迭代进度与下一步 TODO
 
-### P0 — 截图核心闭环
-- [ ] **全屏冻结与选区交互（`app-desktop`）**：在透明无边框多视口中渲染 `xcap` 捕获的高分屏底图纹理，实现鼠标拖拽框选、8 方向手柄微调、像素放大镜与坐标/尺寸 HUD。
-- [ ] **多显示器与 HiDPI 适配（`core-capture` + `app-desktop`）**：正确映射混合 DPI 与负坐标多屏布局，支持跨屏选择或每屏独立 Overlay 视口。
-- [ ] **剪贴板集成（`app-desktop`）**：接入纯 Rust 剪贴板写入（RGBA/PNG 图像、纯文本、HTML、Markdown），支持截图后一键复制与贴图（Pin）持久化缩放/透明度调整。
+### P0 — 截图核心闭环（已完成）
+- [x] **全屏冻结与选区交互（`app-desktop::overlay`）**：在透明无边框多视口中渲染 `xcap` 捕获的高分屏底图纹理，实现鼠标拖拽框选、8 方向手柄微调、方向键逐像素微调、11×11 像素放大镜与坐标/RGB/尺寸 HUD、浮动操作栏。
+- [x] **多显示器与 HiDPI 适配（`core-models` + `core-capture` + `app-desktop`）**：新增 `DesktopSnapshot` 与 `capture_all_monitors()`，按每屏原生 DPI 独立映射逻辑/物理坐标，兼容混合 DPI 与负坐标多屏布局。
+- [x] **剪贴板集成与多窗口贴图（`app-desktop::clipboard` + `app-desktop::pin`）**：接入 `arboard`（MIT/Apache-2.0）支持 RGBA 图像、纯文本、Markdown 与 HTML 剪贴板写入；实现多窗口置顶无边框贴图（滚轮缩放、`Ctrl+滚轮` 透明度调节、拖拽移动与一键复制/保存）。
 
 ### P1 — 矢量标注完善
-- [ ] **实时矢量编辑（`core-annotate` + `app-desktop`）**：在 `egui` 覆盖层与 `AnnotationStack` 之间建立双向交互（选中、拖拽、缩放控制点、属性工具栏、快捷键 `Ctrl+Z` / `Ctrl+Shift+Z`）。
+- [ ] **实时矢量编辑（`core-annotate` + `app-desktop`）**：在冻结选区覆盖层与 `AnnotationStack` 之间建立双向交互（矩形/箭头/手绘/选中/拖拽、属性工具栏、快捷键 `Ctrl+Z` / `Ctrl+Shift+Z`，并在复制/贴图/保存前通过 `rasterize_annotations` 合成）。
 - [ ] **完善 `tiny-skia` 光栅化（`core-annotate`）**：补齐马赛克区域像素均值化/高斯模糊滤波，以及基于纯 Rust 字体渲染（如 `swash` / `parley` / `ab_glyph`）的矢量文字标注合成。
 
 ### P2 — 系统级桌面能力（零 LGPL）
@@ -116,4 +132,4 @@ cargo deny check
 ### P3 — OCR 引擎与结构化导出增强
 - [ ] **真实 OCR 后端接入（`core-ocr`）**：基于 `OcrEngine` Trait 接入本地推理（如 `ort` / `candle` 运行 PaddleOCR、表格结构识别与公式识别模型）或可选的平台原生 OCR（macOS Vision / Windows.Media.Ocr）。
 - [ ] **表格/公式预览与二次校对 UI（`app-desktop` + `core-export`）**：在主窗口增加可编辑表格网格与公式实时预览，支持导出 Word 兼容 MathML、`.xlsx` 多工作表及自定义导出模板。
-- [ ] **CI 流水线**：配置 GitHub Actions 在 Linux / macOS / Windows 上自动执行 `cargo check`、`cargo test`、`cargo clippy` 与 `cargo deny check`。
+- [ ] **CI 流水线**：配置 GitHub Actions 在 Linux / macOS / Windows 上自动执行 `cargo check`、`cargo test`、`cargo clippy`、`cargo deny check` 与多平台 Release 打包。

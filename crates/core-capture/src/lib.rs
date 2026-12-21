@@ -3,9 +3,34 @@
 //! Supports listing attached displays, capturing an entire monitor, and cropping
 //! arbitrary regions into [`core_models::ImageRegion`] without any platform IPC.
 
-use core_models::{ImageRegion, ModelError, MonitorDescriptor, RectI32, RectU32};
+use core_models::{
+    ImageRegion, ModelError, MonitorDescriptor, RectI32, RectU32, virtual_desktop_bounds,
+};
 use thiserror::Error;
-use tracing::debug;
+use tracing::{debug, warn};
+
+/// A single monitor's descriptor paired with its frozen framebuffer snapshot.
+#[derive(Debug, Clone)]
+pub struct MonitorCapture {
+    pub monitor: MonitorDescriptor,
+    pub image: ImageRegion,
+}
+
+/// Simultaneous snapshot of all attached monitors along with virtual desktop bounds.
+#[derive(Debug, Clone)]
+pub struct DesktopSnapshot {
+    pub captures: Vec<MonitorCapture>,
+    pub virtual_bounds: RectI32,
+}
+
+impl DesktopSnapshot {
+    pub fn primary(&self) -> Option<&MonitorCapture> {
+        self.captures
+            .iter()
+            .find(|c| c.monitor.is_primary)
+            .or_else(|| self.captures.first())
+    }
+}
 
 /// Errors returned by screen capture operations.
 #[derive(Debug, Error)]
@@ -40,6 +65,34 @@ pub trait ScreenCapturer: Send + Sync {
             .or_else(|| monitors.first())
             .ok_or(CaptureError::NoMonitorAvailable)?;
         self.capture_monitor(target.id)
+    }
+
+    /// Captures all attached display monitors into a unified [`DesktopSnapshot`]
+    /// preserving each monitor's native HiDPI scale factor and virtual desktop bounds.
+    fn capture_all_monitors(&self) -> Result<DesktopSnapshot, CaptureError> {
+        let monitors = self.list_monitors()?;
+        if monitors.is_empty() {
+            return Err(CaptureError::NoMonitorAvailable);
+        }
+        let mut captures = Vec::with_capacity(monitors.len());
+        for monitor in monitors {
+            match self.capture_monitor(monitor.id) {
+                Ok(image) => captures.push(MonitorCapture { monitor, image }),
+                Err(err) => {
+                    warn!(monitor_id = monitor.id, error = %err, "Skipping monitor during snapshot");
+                }
+            }
+        }
+        if captures.is_empty() {
+            return Err(CaptureError::NoMonitorAvailable);
+        }
+        let descriptors: Vec<MonitorDescriptor> =
+            captures.iter().map(|c| c.monitor.clone()).collect();
+        let virtual_bounds = virtual_desktop_bounds(&descriptors);
+        Ok(DesktopSnapshot {
+            captures,
+            virtual_bounds,
+        })
     }
 
     /// Captures a cropped sub-region on the specified monitor (in monitor-local coordinates).
@@ -99,6 +152,7 @@ impl ScreenCapturer for XcapCapturer {
                     monitor_id,
                     width = rgba_image.width(),
                     height = rgba_image.height(),
+                    scale = desc.scale_factor,
                     "Captured monitor framebuffer"
                 );
                 return Ok(ImageRegion::from_rgba_image(
@@ -109,6 +163,54 @@ impl ScreenCapturer for XcapCapturer {
             }
         }
         Err(CaptureError::MonitorNotFound(monitor_id))
+    }
+
+    fn capture_all_monitors(&self) -> Result<DesktopSnapshot, CaptureError> {
+        let monitors = xcap::Monitor::all()?;
+        if monitors.is_empty() {
+            return Err(CaptureError::NoMonitorAvailable);
+        }
+        let mut captures = Vec::with_capacity(monitors.len());
+        for monitor in monitors {
+            let desc = match Self::describe_monitor(&monitor) {
+                Ok(d) => d,
+                Err(err) => {
+                    warn!(error = %err, "Failed to read monitor metadata");
+                    continue;
+                }
+            };
+            match monitor.capture_image() {
+                Ok(rgba_image) => {
+                    let image = ImageRegion::from_rgba_image(
+                        rgba_image,
+                        Some(desc.bounds),
+                        desc.scale_factor,
+                    );
+                    captures.push(MonitorCapture {
+                        monitor: desc,
+                        image,
+                    });
+                }
+                Err(err) => {
+                    warn!(monitor_id = desc.id, error = %err, "Failed to capture monitor");
+                }
+            }
+        }
+        if captures.is_empty() {
+            return Err(CaptureError::NoMonitorAvailable);
+        }
+        let descriptors: Vec<MonitorDescriptor> =
+            captures.iter().map(|c| c.monitor.clone()).collect();
+        let virtual_bounds = virtual_desktop_bounds(&descriptors);
+        debug!(
+            monitors = captures.len(),
+            ?virtual_bounds,
+            "Captured full multi-monitor desktop snapshot"
+        );
+        Ok(DesktopSnapshot {
+            captures,
+            virtual_bounds,
+        })
     }
 
     fn capture_region(

@@ -1,20 +1,34 @@
 //! Background worker runtime communicating with the `egui` UI thread exclusively
 //! through in-process [`crossbeam_channel`] queues (no IPC, no UI blocking).
 
+use std::path::PathBuf;
 use std::thread::{self, JoinHandle};
 
-use core_capture::{ScreenCapturer, XcapCapturer};
+use core_capture::{DesktopSnapshot, ScreenCapturer, XcapCapturer};
 use core_export::{ExportFormat, ExportPayload, export_document};
 use core_models::{ImageRegion, MonitorDescriptor, RecognizedDocument};
 use core_ocr::{OcrEngine, OcrOptions, StubOcrEngine};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use tracing::{debug, error, info};
 
+use crate::clipboard;
+
 /// Commands sent from the UI main thread to the background worker thread.
 #[derive(Debug)]
 pub enum WorkerCommand {
     ListMonitors,
     CapturePrimary,
+    CaptureAllForOverlay,
+    CopyImage(ImageRegion),
+    CopyText(String),
+    CopyHtml {
+        html: String,
+        alt_text: String,
+    },
+    SavePng {
+        image: ImageRegion,
+        path: PathBuf,
+    },
     RunOcr {
         image: ImageRegion,
         options: OcrOptions,
@@ -31,6 +45,9 @@ pub enum WorkerCommand {
 pub enum WorkerEvent {
     MonitorsListed(Vec<MonitorDescriptor>),
     Captured(ImageRegion),
+    OverlaySnapshotReady(DesktopSnapshot),
+    ClipboardCopied(String),
+    PngSaved(PathBuf),
     OcrCompleted(RecognizedDocument),
     ExportCompleted {
         format: ExportFormat,
@@ -70,6 +87,37 @@ impl BackgroundWorker {
                         },
                         WorkerCommand::CapturePrimary => match capturer.capture_primary() {
                             Ok(region) => WorkerEvent::Captured(region),
+                            Err(err) => WorkerEvent::Error(err.to_string()),
+                        },
+                        WorkerCommand::CaptureAllForOverlay => match capturer.capture_all_monitors()
+                        {
+                            Ok(snapshot) => WorkerEvent::OverlaySnapshotReady(snapshot),
+                            Err(err) => WorkerEvent::Error(err.to_string()),
+                        },
+                        WorkerCommand::CopyImage(region) => match clipboard::copy_image(&region) {
+                            Ok(()) => WorkerEvent::ClipboardCopied(format!(
+                                "Copied {}x{} image to clipboard",
+                                region.width, region.height
+                            )),
+                            Err(err) => WorkerEvent::Error(err.to_string()),
+                        },
+                        WorkerCommand::CopyText(text) => match clipboard::copy_text(&text) {
+                            Ok(()) => WorkerEvent::ClipboardCopied(format!(
+                                "Copied {} chars to clipboard",
+                                text.len()
+                            )),
+                            Err(err) => WorkerEvent::Error(err.to_string()),
+                        },
+                        WorkerCommand::CopyHtml { html, alt_text } => {
+                            match clipboard::copy_html(&html, &alt_text) {
+                                Ok(()) => WorkerEvent::ClipboardCopied(
+                                    "Copied HTML + fallback text to clipboard".to_owned(),
+                                ),
+                                Err(err) => WorkerEvent::Error(err.to_string()),
+                            }
+                        }
+                        WorkerCommand::SavePng { image, path } => match image.save_png(&path) {
+                            Ok(()) => WorkerEvent::PngSaved(path),
                             Err(err) => WorkerEvent::Error(err.to_string()),
                         },
                         WorkerCommand::RunOcr { image, options } => {

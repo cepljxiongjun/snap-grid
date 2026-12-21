@@ -17,4 +17,10 @@ pub enum ModelError {
         image_width: u32,
         image_height: u32,
     },
+
+    #[error("failed to encode image: {0}")]
+    ImageEncode(String),
+
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
 }

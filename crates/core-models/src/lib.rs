@@ -13,5 +13,8 @@ pub use document::{
     TableCell, TableDocument,
 };
 pub use error::ModelError;
-pub use geometry::{ColorRgba, MonitorDescriptor, Point2D, RectI32, RectU32};
+pub use geometry::{
+    ColorRgba, MonitorDescriptor, Point2D, RectI32, RectU32, logical_rect_to_physical,
+    virtual_desktop_bounds,
+};
 pub use image_region::ImageRegion;

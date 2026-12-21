@@ -43,6 +43,9 @@ mitex = "0.2.4"
 # Concurrency (UI main thread <-> background workers, no IPC)
 crossbeam-channel = "0.5.17"
 
+# Cross-platform clipboard (RGBA image, text, HTML)
+arboard = "3.7.0"
+
 # Serialization, error handling, and logging
 serde = { version = "1.0.230", features = ["derive"] }
 thiserror = "2.0.21"
@@ -54,3 +57,8 @@ unsafe_code = "warn"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = "symbols"
