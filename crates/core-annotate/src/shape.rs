@@ -51,6 +51,12 @@ pub enum AnnotationKind {
         color: ColorRgba,
         font_size: f32,
     },
+    StepNumber {
+        center: Point2D,
+        number: u32,
+        color: ColorRgba,
+        radius: f32,
+    },
 }
 
 impl AnnotationKind {
@@ -78,6 +84,10 @@ impl AnnotationKind {
             Self::Text { origin, .. } => {
                 origin.x += dx;
                 origin.y += dy;
+            }
+            Self::StepNumber { center, .. } => {
+                center.x += dx;
+                center.y += dy;
             }
         }
     }
@@ -122,6 +132,10 @@ impl AnnotationKind {
                 let est_w = (content.chars().count().max(1) as f32) * font_size * 0.62;
                 let est_h = font_size * 1.25;
                 (origin.x, origin.y, origin.x + est_w, origin.y + est_h)
+            }
+            Self::StepNumber { center, radius, .. } => {
+                let r = (*radius).max(8.0);
+                (center.x - r, center.y - r, center.x + r, center.y + r)
             }
         }
     }
@@ -176,6 +190,11 @@ impl AnnotationKind {
                     && point.x <= max_x + tolerance
                     && point.y >= min_y - tolerance
                     && point.y <= max_y + tolerance
+            }
+            Self::StepNumber { center, radius, .. } => {
+                let dx = point.x - center.x;
+                let dy = point.y - center.y;
+                (dx * dx + dy * dy).sqrt() <= (*radius).max(8.0) + tolerance
             }
         }
     }
@@ -248,7 +267,31 @@ impl AnnotationKind {
                 color: *color,
                 font_size: (font_size * avg_scale).max(8.0),
             },
+            Self::StepNumber {
+                center,
+                number,
+                color,
+                radius,
+            } => Self::StepNumber {
+                center: Point2D::new(
+                    (center.x - origin_x) * scale_x,
+                    (center.y - origin_y) * scale_y,
+                ),
+                number: *number,
+                color: *color,
+                radius: (radius * avg_scale).max(8.0),
+            },
         }
+    }
+}
+
+/// Returns a high-contrast label color (dark slate or white) for a filled badge background.
+pub fn contrasting_label_color(bg: ColorRgba) -> ColorRgba {
+    let luma = 0.299 * (bg.r as f32) + 0.587 * (bg.g as f32) + 0.114 * (bg.b as f32);
+    if luma > 180.0 {
+        ColorRgba::new(15, 23, 42, 255)
+    } else {
+        ColorRgba::WHITE
     }
 }
 
@@ -294,5 +337,45 @@ pub struct AnnotationItem {
 impl AnnotationItem {
     pub const fn new(id: AnnotationId, kind: AnnotationKind) -> Self {
         Self { id, kind }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn step_number_geometry_and_crop() {
+        let mut badge = AnnotationKind::StepNumber {
+            center: Point2D::new(100.0, 80.0),
+            number: 3,
+            color: ColorRgba::RED,
+            radius: 13.0,
+        };
+
+        assert_eq!(badge.bounding_box(), (87.0, 67.0, 113.0, 93.0));
+        assert!(badge.hit_test(Point2D::new(100.0, 80.0), 0.0));
+        assert!(badge.hit_test(Point2D::new(115.0, 80.0), 3.0));
+        assert!(!badge.hit_test(Point2D::new(125.0, 80.0), 3.0));
+
+        badge.translate(10.0, -20.0);
+        assert_eq!(badge.bounding_box(), (97.0, 47.0, 123.0, 73.0));
+
+        let cropped = badge.transform_to_crop(50.0, 20.0, 2.0, 2.0);
+        assert_eq!(
+            cropped,
+            AnnotationKind::StepNumber {
+                center: Point2D::new(120.0, 80.0),
+                number: 3,
+                color: ColorRgba::RED,
+                radius: 26.0,
+            }
+        );
+
+        assert_eq!(
+            contrasting_label_color(ColorRgba::YELLOW),
+            ColorRgba::new(15, 23, 42, 255)
+        );
+        assert_eq!(contrasting_label_color(ColorRgba::RED), ColorRgba::WHITE);
     }
 }

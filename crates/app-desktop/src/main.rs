@@ -6,6 +6,7 @@ mod config;
 mod fonts;
 mod hotkey;
 mod overlay;
+mod overlay_icons;
 mod pin;
 mod tray;
 mod worker;

@@ -4,10 +4,10 @@ use ab_glyph::{Font, FontVec, PxScale, ScaleFont, point};
 use core_models::{ColorRgba, ImageRegion, ModelError, Point2D, RectI32};
 use thiserror::Error;
 use tiny_skia::{
-    Color, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform,
+    Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform,
 };
 
-use crate::{AnnotationItem, AnnotationKind, StrokeStyle};
+use crate::{AnnotationItem, AnnotationKind, StrokeStyle, contrasting_label_color};
 
 /// Errors produced during vector annotation rasterization.
 #[derive(Debug, Error)]
@@ -226,6 +226,53 @@ fn draw_item(pixmap: &mut Pixmap, kind: &AnnotationKind, font: Option<&FontVec>)
                 draw_text_ab_glyph(pixmap, *origin, content, *color, (*font_size).max(8.0), font);
             } else {
                 draw_text_bitmap_fallback(pixmap, *origin, content, *color, (*font_size).max(8.0));
+            }
+        }
+        AnnotationKind::StepNumber {
+            center,
+            number,
+            color,
+            radius,
+        } => {
+            let r = (*radius).max(8.0);
+            if let Some(path) = PathBuilder::from_circle(center.x, center.y, r) {
+                let paint = to_paint(*color);
+                pixmap.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+            }
+
+            let label = number.to_string();
+            let text_color = contrasting_label_color(*color);
+            let font_size = if label.len() >= 2 {
+                r * 1.15
+            } else {
+                r * 1.35
+            };
+
+            if let Some(font) = font {
+                let scale = PxScale::from(font_size);
+                let scaled = font.as_scaled(scale);
+                let mut text_w = 0.0_f32;
+                let mut prev = None;
+                for ch in label.chars() {
+                    let glyph_id = scaled.glyph_id(ch);
+                    if let Some(p) = prev {
+                        text_w += scaled.kern(p, glyph_id);
+                    }
+                    text_w += scaled.h_advance(glyph_id);
+                    prev = Some(glyph_id);
+                }
+                let cap_h = scaled.ascent() * 0.72;
+                let origin = Point2D::new(
+                    center.x - text_w * 0.5,
+                    center.y + cap_h * 0.5 - scaled.ascent(),
+                );
+                draw_text_ab_glyph(pixmap, origin, &label, text_color, font_size, font);
+            } else {
+                let scale = (font_size / 8.0).round().max(1.0);
+                let approx_w = (label.chars().count() as f32) * 6.0 * scale - scale;
+                let approx_h = 7.0 * scale;
+                let origin = Point2D::new(center.x - approx_w * 0.5, center.y - approx_h * 0.5);
+                draw_text_bitmap_fallback(pixmap, origin, &label, text_color, font_size);
             }
         }
     }
@@ -519,5 +566,49 @@ mod tests {
             .filter(|px| px[0] != 255 || px[1] != 255 || px[2] != 255)
             .count();
         assert!(painted_pixels > 20, "expected text to paint non-white pixels");
+    }
+
+    #[test]
+    fn step_number_rasterizer_paints_circle_and_label() {
+        let rgba = vec![255u8; 64 * 64 * 4];
+        let region = ImageRegion::from_rgba(64, 64, rgba, None, 1.0).expect("valid region");
+        let items = vec![AnnotationItem::new(
+            1,
+            AnnotationKind::StepNumber {
+                center: Point2D::new(32.0, 32.0),
+                number: 1,
+                color: ColorRgba::RED,
+                radius: 14.0,
+            },
+        )];
+
+        let out = rasterize_annotations(&region, &items).expect("step number raster");
+        // Verify red circle pixels were painted inside radius.
+        let red_pixels = out
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[0] > 200 && px[1] < 100 && px[2] < 100)
+            .count();
+        assert!(
+            red_pixels > 300,
+            "expected filled red circle pixels, got {red_pixels}"
+        );
+
+        // Verify contrasting light label pixels exist near the circle center.
+        let mut bright_near_center = 0usize;
+        for y in 22..42 {
+            for x in 22..42 {
+                let p = out.sample_rgba(x, y).expect("pixel");
+                if p.r > 235 && p.g > 150 && p.b > 150 {
+                    bright_near_center += 1;
+                }
+            }
+        }
+        assert!(
+            bright_near_center > 5,
+            "expected contrasting label pixels near center, got {bright_near_center}"
+        );
     }
 }

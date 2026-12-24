@@ -137,5 +137,5 @@ sudo apt-get install -y mingw-w64 zip
   - 中英双语空间融合（`merge_bilingual_words`）：并行运行 `zh-Hans` 与 `en-US` 并按框重合度择优融合，修复编号与字母被误识别为中文/符号的问题（如 `SOM×佣0938` → `SOMX000938`、`*` → `X`），并采用 X 区间投影支持左/中/右对齐表格列聚类。
   - 可选高精度视觉模型 OCR（`vision_http.rs`）：Windows 端通过原生 `winhttp.dll`（零 OpenSSL/C 依赖）直接对接本地 Ollama（如 `qwen2.5vl`）或兼容 OpenAI 协议的视觉大模型 API。
 - [x] **表格/公式二次校对 UI 与 Word MathML / `.xlsx` 导出（`app-desktop` + `core-export`）**：主窗口支持可编辑表格网格（逐格修改、加行/加列、一键保存 `.xlsx`）、LaTeX 公式实时编辑与 Word 兼容 MathML（含 `xmlns` 命名空间）转换。
-- [x] **CI 流水线（`.github/workflows/ci.yml`）**：配置 GitHub Actions 在 Linux / macOS / Windows 上自动执行 `cargo check`、`cargo test`、`cargo clippy`、`cargo deny check` 与 Windows Release 打包。
+- [x] **手动打包流水线（`.github/workflows/ci.yml`）**：改为 GitHub Actions 手动触发（`workflow_dispatch`），默认构建 Windows x86_64 便携包并上传可下载产物（Artifact），按需可选 Linux / macOS / 全平台以及打包前检查（`cargo check` / `test` / `clippy` / `cargo-deny`）。
 - [ ] **跨平台本地深度学习 OCR（ONNX / Candle）与 macOS 原生能力**：后续可扩展本地公式/表格深度学习模型（如 PaddleOCR / Pix2Text）以及 macOS `NSStatusBar` / `CGEventTap` / Vision OCR 与 Wayland GlobalShortcuts Portal。

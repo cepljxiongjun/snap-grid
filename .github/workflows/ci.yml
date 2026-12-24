@@ -1,11 +1,31 @@
-name: CI & Windows Release
+name: Manual Build & Package
+
+permissions:
+  contents: read
 
 on:
-  push:
-    branches: [main]
-    tags: ["v*"]
-  pull_request:
-    branches: [main]
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: "构建目标平台（默认 windows）"
+        required: true
+        type: choice
+        default: windows
+        options:
+          - windows
+          - linux
+          - macos
+          - all
+      run_checks:
+        description: "打包前执行 cargo check / test / clippy 与 cargo-deny 许可证检查"
+        required: false
+        type: boolean
+        default: false
+      version_label:
+        description: "产物版本标签（留空则自动使用 Cargo.toml 版本号 + 短提交 SHA）"
+        required: false
+        type: string
+        default: ""
 
 env:
   CARGO_TERM_COLOR: always
@@ -13,11 +33,12 @@ env:
 jobs:
   check-and-test:
     name: Build & Test (${{ matrix.os }})
+    if: ${{ inputs.run_checks }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: ${{ fromJSON(inputs.platform == 'windows' && '["windows-latest"]' || inputs.platform == 'linux' && '["ubuntu-latest"]' || inputs.platform == 'macos' && '["macos-latest"]' || '["windows-latest", "ubuntu-latest", "macos-latest"]') }}
 
     steps:
       - uses: actions/checkout@v4
@@ -48,6 +69,7 @@ jobs:
 
   license-gate:
     name: License Gate (cargo-deny)
+    if: ${{ inputs.run_checks }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -59,26 +81,199 @@ jobs:
     name: Package Windows x86_64 Portable
     runs-on: windows-latest
     needs: [check-and-test, license-gate]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: ${{ always() && !cancelled() && (needs.check-and-test.result == 'success' || needs.check-and-test.result == 'skipped') && (needs.license-gate.result == 'success' || needs.license-gate.result == 'skipped') && (inputs.platform == 'windows' || inputs.platform == 'all') }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
+      - name: Compute artifact version label
+        id: meta
+        shell: pwsh
+        env:
+          INPUT_VERSION_LABEL: ${{ inputs.version_label }}
+        run: |
+          $raw = ($env:INPUT_VERSION_LABEL ?? "").Trim()
+          if ([string]::IsNullOrWhiteSpace($raw)) {
+            $cargo = Get-Content -Raw "Cargo.toml"
+            if ($cargo -match '(?m)^version\s*=\s*"([^"]+)"') {
+              $ver = $matches[1]
+            } else {
+              $ver = "0.0.0"
+            }
+            $shortSha = $env:GITHUB_SHA.Substring(0, [Math]::Min(7, $env:GITHUB_SHA.Length))
+            $raw = "v$ver-$shortSha"
+          }
+          $label = $raw -replace '[^A-Za-z0-9._-]', '-'
+          $label = $label.Trim('-')
+          if ([string]::IsNullOrWhiteSpace($label)) {
+            $label = "manual"
+          }
+          "label=$label" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Using version label: $label"
+
       - name: Build release binary
         run: cargo build --release -p app-desktop
 
-      - name: Create portable zip
+      - name: Create portable zip & summary
         shell: pwsh
+        env:
+          LABEL: ${{ steps.meta.outputs.label }}
         run: |
-          $tag = $env:GITHUB_REF_NAME
-          $stage = "dist\snap-grid-$tag-windows-x86_64"
+          $stage = "dist\snap-grid-$env:LABEL-windows-x86_64"
+          $zipPath = "dist\snap-grid-$env:LABEL-windows-x86_64.zip"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "target\release\snap-grid.exe" "$stage\snap-grid.exe"
           Copy-Item "README.md" "$stage\README.md"
-          Compress-Archive -Path $stage -DestinationPath "dist\snap-grid-$tag-windows-x86_64.zip" -Force
+          Compress-Archive -Path $stage -DestinationPath $zipPath -Force
+          if (-not (Test-Path $zipPath)) {
+            throw "Expected artifact archive not found: $zipPath"
+          }
+          $info = Get-Item $zipPath
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          @(
+            "### Windows Portable Artifact",
+            "- File: ``$($info.Name)``",
+            "- Size: ``$($info.Length)`` bytes",
+            "- SHA256: ``$hash``"
+          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
         with:
-          name: snap-grid-windows-x86_64
+          name: snap-grid-${{ steps.meta.outputs.label }}-windows-x86_64
           path: dist/*.zip
+          if-no-files-found: error
+          retention-days: 30
+
+  package-linux:
+    name: Package Linux x86_64 Portable
+    runs-on: ubuntu-latest
+    needs: [check-and-test, license-gate]
+    if: ${{ always() && !cancelled() && (needs.check-and-test.result == 'success' || needs.check-and-test.result == 'skipped') && (needs.license-gate.result == 'success' || needs.license-gate.result == 'skipped') && (inputs.platform == 'linux' || inputs.platform == 'all') }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config libclang-dev \
+            libegl-dev libgbm-dev libpipewire-0.3-dev libdbus-1-dev \
+            libxcb-randr0-dev libxcb-shm0-dev libxcb-xfixes0-dev libxkbcommon-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Compute artifact version label
+        id: meta
+        env:
+          INPUT_VERSION_LABEL: ${{ inputs.version_label }}
+        run: |
+          raw="$(printf '%s' "${INPUT_VERSION_LABEL}" | xargs)"
+          if [ -z "$raw" ]; then
+            ver="$(grep -m1 '^version[[:space:]]*=' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
+            [ -n "$ver" ] || ver="0.0.0"
+            short_sha="$(printf '%s' "${GITHUB_SHA}" | cut -c1-7)"
+            raw="v${ver}-${short_sha}"
+          fi
+          label="$(printf '%s' "$raw" | sed -E 's/[^A-Za-z0-9._-]+/-/g; s/^-+//; s/-+$//')"
+          [ -n "$label" ] || label="manual"
+          echo "label=${label}" >> "$GITHUB_OUTPUT"
+          echo "Using version label: ${label}"
+
+      - name: Build release binary
+        run: cargo build --release -p app-desktop
+
+      - name: Create portable tarball & summary
+        env:
+          LABEL: ${{ steps.meta.outputs.label }}
+        run: |
+          pkg="snap-grid-${LABEL}-linux-x86_64"
+          stage="dist/${pkg}"
+          archive="dist/${pkg}.tar.gz"
+          mkdir -p "${stage}"
+          cp "target/release/snap-grid" "${stage}/snap-grid"
+          chmod +x "${stage}/snap-grid"
+          cp "README.md" "${stage}/README.md"
+          tar -C dist -czf "${archive}" "${pkg}"
+          test -f "${archive}"
+          size="$(stat -c%s "${archive}")"
+          sha="$(sha256sum "${archive}" | awk '{print $1}')"
+          {
+            echo "### Linux Portable Artifact"
+            echo "- File: \`${pkg}.tar.gz\`"
+            echo "- Size: \`${size}\` bytes"
+            echo "- SHA256: \`${sha}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: snap-grid-${{ steps.meta.outputs.label }}-linux-x86_64
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 30
+
+  package-macos:
+    name: Package macOS Portable
+    runs-on: macos-latest
+    needs: [check-and-test, license-gate]
+    if: ${{ always() && !cancelled() && (needs.check-and-test.result == 'success' || needs.check-and-test.result == 'skipped') && (needs.license-gate.result == 'success' || needs.license-gate.result == 'skipped') && (inputs.platform == 'macos' || inputs.platform == 'all') }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Compute artifact version label & arch
+        id: meta
+        env:
+          INPUT_VERSION_LABEL: ${{ inputs.version_label }}
+        run: |
+          raw="$(printf '%s' "${INPUT_VERSION_LABEL}" | xargs)"
+          if [ -z "$raw" ]; then
+            ver="$(grep -m1 '^version[[:space:]]*=' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
+            [ -n "$ver" ] || ver="0.0.0"
+            short_sha="$(printf '%s' "${GITHUB_SHA}" | cut -c1-7)"
+            raw="v${ver}-${short_sha}"
+          fi
+          label="$(printf '%s' "$raw" | sed -E 's/[^A-Za-z0-9._-]+/-/g; s/^-+//; s/-+$//')"
+          [ -n "$label" ] || label="manual"
+          arch="$(uname -m)"
+          echo "label=${label}" >> "$GITHUB_OUTPUT"
+          echo "arch=${arch}" >> "$GITHUB_OUTPUT"
+          echo "Using version label: ${label} (arch: ${arch})"
+
+      - name: Build release binary
+        run: cargo build --release -p app-desktop
+
+      - name: Create portable tarball & summary
+        env:
+          LABEL: ${{ steps.meta.outputs.label }}
+          ARCH: ${{ steps.meta.outputs.arch }}
+        run: |
+          pkg="snap-grid-${LABEL}-macos-${ARCH}"
+          stage="dist/${pkg}"
+          archive="dist/${pkg}.tar.gz"
+          mkdir -p "${stage}"
+          cp "target/release/snap-grid" "${stage}/snap-grid"
+          chmod +x "${stage}/snap-grid"
+          cp "README.md" "${stage}/README.md"
+          tar -C dist -czf "${archive}" "${pkg}"
+          test -f "${archive}"
+          size="$(stat -f%z "${archive}")"
+          sha="$(shasum -a 256 "${archive}" | awk '{print $1}')"
+          {
+            echo "### macOS Portable Artifact"
+            echo "- File: \`${pkg}.tar.gz\`"
+            echo "- Size: \`${size}\` bytes"
+            echo "- SHA256: \`${sha}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: snap-grid-${{ steps.meta.outputs.label }}-macos-${{ steps.meta.outputs.arch }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 30

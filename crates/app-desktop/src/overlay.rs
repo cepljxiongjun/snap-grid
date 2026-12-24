@@ -5,7 +5,7 @@
 
 use core_annotate::{
     AnnotationCommand, AnnotationId, AnnotationItem, AnnotationKind, AnnotationStack, StrokeStyle,
-    rasterize_annotations,
+    contrasting_label_color, rasterize_annotations,
 };
 use core_capture::{DesktopSnapshot, MonitorCapture};
 use core_models::{ColorRgba, ImageRegion, MonitorDescriptor, Point2D, RectI32, RectU32};
@@ -14,6 +14,12 @@ use egui::{
     Align2, Color32, ColorImage, Context, CornerRadius, CursorIcon, FontId, Frame, Key, Margin,
     Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2, ViewportBuilder,
     ViewportId,
+};
+
+use crate::overlay_icons::{
+    ButtonTone, IconKind, SELECTION_BLUE, apply_light_card_visuals, color_swatch_button,
+    light_card_frame, size_dot_button, subbar_pill_button, toolbar_divider, toolbar_drag_grip,
+    toolbar_icon_button,
 };
 
 /// Result emitted when the user finishes or cancels an overlay capture session.
@@ -33,17 +39,24 @@ enum OverlayTool {
     Region,
     /// Select and drag/delete existing vector annotations.
     Select,
+    /// Click or drag over existing annotations to remove them.
+    Eraser,
     Rectangle,
     Ellipse,
     Arrow,
     Freehand,
     Mosaic,
     Text,
+    StepNumber,
 }
 
 impl OverlayTool {
     fn is_drawing(self) -> bool {
-        !matches!(self, Self::Region | Self::Select)
+        !matches!(self, Self::Region | Self::Select | Self::Eraser)
+    }
+
+    fn has_style_bar(self) -> bool {
+        self != Self::Region
     }
 }
 
@@ -118,12 +131,18 @@ struct MonitorOverlay {
     selection: Option<Rect>,
     drag_mode: DragMode,
     tool: OverlayTool,
+    last_shape_tool: OverlayTool,
     active_color: ColorRgba,
     stroke_width: f32,
     font_size: f32,
+    mosaic_block_size: u32,
+    step_radius: f32,
     annotations: AnnotationStack,
     selected_annotation: Option<AnnotationId>,
     pending_text: Option<PendingTextInput>,
+    toolbar_user_offset: Vec2,
+    last_toolbar_rect: Option<Rect>,
+    last_subbar_rect: Option<Rect>,
 }
 
 impl MonitorOverlay {
@@ -135,12 +154,18 @@ impl MonitorOverlay {
             selection: None,
             drag_mode: DragMode::None,
             tool: OverlayTool::Region,
+            last_shape_tool: OverlayTool::Rectangle,
             active_color: ColorRgba::RED,
             stroke_width: 3.0,
             font_size: 20.0,
+            mosaic_block_size: 12,
+            step_radius: 13.0,
             annotations: AnnotationStack::new(),
             selected_annotation: None,
             pending_text: None,
+            toolbar_user_offset: Vec2::ZERO,
+            last_toolbar_rect: None,
+            last_subbar_rect: None,
         }
     }
 
@@ -262,7 +287,7 @@ impl MonitorOverlay {
                 if rect.width() >= 4.0 && rect.height() >= 4.0 {
                     Some(AnnotationKind::Mosaic {
                         bounds,
-                        block_size: 12,
+                        block_size: self.mosaic_block_size,
                     })
                 } else {
                     None
@@ -270,6 +295,46 @@ impl MonitorOverlay {
             }
             _ => None,
         }
+    }
+
+    fn next_step_number(&self) -> u32 {
+        self.annotations
+            .items()
+            .iter()
+            .filter_map(|item| match item.kind {
+                AnnotationKind::StepNumber { number, .. } => Some(number),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1)
+    }
+
+    fn erase_at(&mut self, pos: Pos2) -> bool {
+        let hit = self
+            .annotations
+            .items()
+            .iter()
+            .rev()
+            .find(|item| item.kind.hit_test(Point2D::new(pos.x, pos.y), 8.0))
+            .map(|item| item.id);
+        if let Some(id) = hit {
+            self.annotations.execute(AnnotationCommand::Remove(id));
+            if self.selected_annotation == Some(id) {
+                self.selected_annotation = None;
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    fn pointer_on_toolbar(&self, pos: Option<Pos2>) -> bool {
+        let Some(p) = pos else {
+            return false;
+        };
+        self.last_toolbar_rect.is_some_and(|r| r.contains(p))
+            || self.last_subbar_rect.is_some_and(|r| r.contains(p))
     }
 
     fn commit_pending_text(&mut self) {
@@ -486,7 +551,7 @@ impl OverlaySession {
                     // Pointer cursor styling.
                     update_overlay_cursor(ui, overlay, pointer_pos);
 
-                    // Click handling for Text tool & Select tool.
+                    // Click handling for Text, StepNumber, Eraser, and Select tools.
                     if response.clicked()
                         && let Some(click_pos) = response.interact_pointer_pos()
                     {
@@ -499,6 +564,24 @@ impl OverlaySession {
                                 buffer: String::new(),
                                 just_opened: true,
                             });
+                        } else if overlay.tool == OverlayTool::StepNumber
+                            && overlay.selection.is_some_and(|s| s.contains(click_pos))
+                        {
+                            let id = overlay.annotations.allocate_id();
+                            let number = overlay.next_step_number();
+                            overlay.annotations.execute(AnnotationCommand::Add(
+                                AnnotationItem::new(
+                                    id,
+                                    AnnotationKind::StepNumber {
+                                        center: Point2D::new(click_pos.x, click_pos.y),
+                                        number,
+                                        color: overlay.active_color,
+                                        radius: overlay.step_radius,
+                                    },
+                                ),
+                            ));
+                        } else if overlay.tool == OverlayTool::Eraser {
+                            overlay.erase_at(click_pos);
                         } else if overlay.tool == OverlayTool::Select {
                             let hit = overlay
                                 .annotations
@@ -561,7 +644,7 @@ impl OverlaySession {
                                 clipped.rect_stroke(
                                     bbox,
                                     CornerRadius::same(2),
-                                    Stroke::new(1.5, Color32::from_rgb(56, 189, 248)),
+                                    Stroke::new(1.5, SELECTION_BLUE),
                                     StrokeKind::Outside,
                                 );
                             }
@@ -587,7 +670,7 @@ impl OverlaySession {
                         painter.rect_stroke(
                             sel,
                             CornerRadius::ZERO,
-                            Stroke::new(1.5, Color32::from_rgb(56, 189, 248)),
+                            Stroke::new(2.0, SELECTION_BLUE),
                             StrokeKind::Outside,
                         );
                         if overlay.tool == OverlayTool::Region {
@@ -614,7 +697,7 @@ impl OverlaySession {
                     }
 
                     // Inline floating text input editor when placing a Text annotation.
-                    show_pending_text_editor(ui, overlay);
+                    show_pending_text_editor(ui, overlay, full_rect);
 
                     // Floating pixel magnifier & RGB/coordinate HUD while selecting/resizing.
                     let show_magnifier = matches!(
@@ -625,7 +708,7 @@ impl OverlaySession {
                         paint_magnifier_hud(ui.painter(), overlay, full_rect, pos);
                     }
 
-                    // Floating two-row annotation + action toolbar anchored to the selection.
+                    // Floating light-card icon toolbar + dynamic secondary style sub-bar.
                     if matches!(overlay.drag_mode, DragMode::None)
                         && let Some(sel) = overlay.selection
                         && sel.width() >= 4.0
@@ -635,6 +718,9 @@ impl OverlaySession {
                         if !matches!(toolbar_outcome, OverlayOutcome::None) {
                             outcome = toolbar_outcome;
                         }
+                    } else {
+                        overlay.last_toolbar_rect = None;
+                        overlay.last_subbar_rect = None;
                     }
                 });
             });
@@ -648,6 +734,9 @@ impl OverlaySession {
 }
 
 fn update_overlay_cursor(ui: &egui::Ui, overlay: &MonitorOverlay, pointer_pos: Option<Pos2>) {
+    if overlay.pointer_on_toolbar(pointer_pos) {
+        return;
+    }
     match overlay.tool {
         OverlayTool::Region => {
             let hovered_handle = pointer_pos
@@ -665,7 +754,17 @@ fn update_overlay_cursor(ui: &egui::Ui, overlay: &MonitorOverlay, pointer_pos: O
             }
         }
         OverlayTool::Select => ui.ctx().set_cursor_icon(CursorIcon::Default),
+        OverlayTool::Eraser => ui.ctx().set_cursor_icon(CursorIcon::Crosshair),
         OverlayTool::Text => ui.ctx().set_cursor_icon(CursorIcon::Text),
+        OverlayTool::StepNumber => {
+            if let (Some(sel), Some(pos)) = (overlay.selection, pointer_pos)
+                && sel.contains(pos)
+            {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            } else {
+                ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
+            }
+        }
         _ => ui.ctx().set_cursor_icon(CursorIcon::Crosshair),
     }
 }
@@ -687,10 +786,12 @@ fn handle_overlay_drag(
                     } else if sel.contains(origin) {
                         overlay.drag_mode = DragMode::MovingSelection { last_pos: origin };
                     } else {
+                        overlay.toolbar_user_offset = Vec2::ZERO;
                         overlay.drag_mode = DragMode::CreatingSelection { anchor: origin };
                         overlay.selection = Some(Rect::from_two_pos(origin, origin));
                     }
                 } else {
+                    overlay.toolbar_user_offset = Vec2::ZERO;
                     overlay.drag_mode = DragMode::CreatingSelection { anchor: origin };
                     overlay.selection = Some(Rect::from_two_pos(origin, origin));
                 }
@@ -713,6 +814,9 @@ fn handle_overlay_drag(
                     };
                 }
             }
+            OverlayTool::Eraser => {
+                overlay.erase_at(origin);
+            }
             OverlayTool::Freehand => {
                 if overlay.selection.is_some_and(|s| s.contains(origin)) {
                     overlay.drag_mode = DragMode::DrawingFreehand {
@@ -731,7 +835,7 @@ fn handle_overlay_drag(
                     };
                 }
             }
-            OverlayTool::Text => {}
+            OverlayTool::Text | OverlayTool::StepNumber => {}
         }
     }
 
@@ -739,6 +843,10 @@ fn handle_overlay_drag(
         && let Some(current) = response.interact_pointer_pos()
     {
         let clamped = clamp_pos(current, full_rect);
+        if overlay.tool == OverlayTool::Eraser && matches!(overlay.drag_mode, DragMode::None) {
+            overlay.erase_at(clamped);
+            return;
+        }
         match &mut overlay.drag_mode {
             DragMode::CreatingSelection { anchor } => {
                 overlay.selection =
@@ -842,10 +950,20 @@ fn handle_overlay_drag(
     }
 }
 
-fn show_pending_text_editor(ui: &mut egui::Ui, overlay: &mut MonitorOverlay) {
-    let Some(origin) = overlay.pending_text.as_ref().map(|p| p.origin) else {
+fn show_pending_text_editor(ui: &mut egui::Ui, overlay: &mut MonitorOverlay, full_rect: Rect) {
+    let Some(raw_origin) = overlay.pending_text.as_ref().map(|p| p.origin) else {
         return;
     };
+    let origin = Pos2::new(
+        raw_origin.x.clamp(
+            full_rect.min.x + 6.0,
+            (full_rect.max.x - 280.0).max(full_rect.min.x + 6.0),
+        ),
+        raw_origin.y.clamp(
+            full_rect.min.y + 6.0,
+            (full_rect.max.y - 44.0).max(full_rect.min.y + 6.0),
+        ),
+    );
 
     let mut commit = false;
     let mut cancel = false;
@@ -854,36 +972,31 @@ fn show_pending_text_editor(ui: &mut egui::Ui, overlay: &mut MonitorOverlay) {
         .fixed_pos(origin)
         .order(egui::Order::Foreground)
         .show(ui.ctx(), |ui| {
-            apply_high_contrast_toolbar_visuals(ui);
-            Frame::NONE
-                .fill(Color32::from_rgba_unmultiplied(15, 23, 42, 245))
-                .stroke(Stroke::new(1.2, Color32::from_rgb(56, 189, 248)))
-                .corner_radius(CornerRadius::same(4))
-                .inner_margin(Margin::same(6))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        if let Some(pending) = overlay.pending_text.as_mut() {
-                            let resp = ui.add(
-                                egui::TextEdit::singleline(&mut pending.buffer)
-                                    .hint_text("输入标注文字...")
-                                    .desired_width(190.0),
-                            );
-                            if pending.just_opened {
-                                resp.request_focus();
-                                pending.just_opened = false;
-                            }
-                            if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                                commit = true;
-                            }
+            apply_light_card_visuals(ui);
+            light_card_frame(Margin::same(6)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if let Some(pending) = overlay.pending_text.as_mut() {
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut pending.buffer)
+                                .hint_text("输入标注文字...")
+                                .desired_width(190.0),
+                        );
+                        if pending.just_opened {
+                            resp.request_focus();
+                            pending.just_opened = false;
                         }
-                        if ui.small_button("确定").clicked() {
+                        if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                             commit = true;
                         }
-                        if ui.small_button("取消").clicked() {
-                            cancel = true;
-                        }
-                    });
+                    }
+                    if ui.small_button("确定").clicked() {
+                        commit = true;
+                    }
+                    if ui.small_button("取消").clicked() {
+                        cancel = true;
+                    }
                 });
+            });
         });
 
     if commit {
@@ -1011,6 +1124,29 @@ fn paint_annotation_preview(painter: &egui::Painter, kind: &AnnotationKind) {
                 to_egui_color(*color),
             );
         }
+        AnnotationKind::StepNumber {
+            center,
+            number,
+            color,
+            radius,
+        } => {
+            let r = (*radius).max(8.0);
+            let c = Pos2::new(center.x, center.y);
+            painter.circle_filled(c, r, to_egui_color(*color));
+            let label = number.to_string();
+            let font_size = if label.len() >= 2 {
+                r * 1.15
+            } else {
+                r * 1.35
+            };
+            painter.text(
+                c,
+                Align2::CENTER_CENTER,
+                label,
+                FontId::proportional(font_size),
+                to_egui_color(contrasting_label_color(*color)),
+            );
+        }
     }
 }
 
@@ -1118,28 +1254,22 @@ fn paint_scrim_around(painter: &egui::Painter, full: Rect, hole: Rect, color: Co
 }
 
 fn paint_resize_handles(painter: &egui::Painter, rect: Rect) {
-    let half = Vec2::splat(4.0);
+    const RADIUS: f32 = 4.5;
     for handle in ResizeHandle::ALL {
         let center = handle.position_on(rect);
-        let box_rect = Rect::from_center_size(center, half * 2.0);
-        painter.rect_filled(box_rect, CornerRadius::same(1), Color32::WHITE);
-        painter.rect_stroke(
-            box_rect,
-            CornerRadius::same(1),
-            Stroke::new(1.25, Color32::from_rgb(14, 165, 233)),
-            StrokeKind::Inside,
-        );
+        painter.circle_filled(center, RADIUS, SELECTION_BLUE);
+        painter.circle_stroke(center, RADIUS, Stroke::new(1.5, Color32::WHITE));
     }
 }
 
 fn paint_size_badge(painter: &egui::Painter, sel: Rect, full: Rect, phys: RectU32) {
     let text = format!(
-        "{} × {} px  ({}, {})",
-        phys.width, phys.height, phys.x, phys.y
+        "{},{}  {} × {} px",
+        phys.x, phys.y, phys.width, phys.height
     );
     let font = FontId::monospace(12.0);
     let galley = painter.layout_no_wrap(text, font, Color32::WHITE);
-    let pad = Vec2::new(8.0, 4.0);
+    let pad = Vec2::new(9.0, 4.0);
     let badge_size = galley.size() + pad * 2.0;
 
     let mut pos = Pos2::new(sel.min.x, sel.min.y - badge_size.y - 6.0);
@@ -1153,8 +1283,8 @@ fn paint_size_badge(painter: &egui::Painter, sel: Rect, full: Rect, phys: RectU3
     let badge_rect = Rect::from_min_size(pos, badge_size);
     painter.rect_filled(
         badge_rect,
-        CornerRadius::same(4),
-        Color32::from_rgba_unmultiplied(15, 23, 42, 225),
+        CornerRadius::same(6),
+        Color32::from_rgba_unmultiplied(15, 23, 42, 220),
     );
     painter.galley(badge_rect.min + pad, galley, Color32::WHITE);
 }
@@ -1279,20 +1409,62 @@ fn paint_magnifier_hud(
     );
 }
 
-fn apply_high_contrast_toolbar_visuals(ui: &mut egui::Ui) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.override_text_color = Some(Color32::from_rgb(248, 250, 252));
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(30, 41, 59);
-    visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(30, 41, 59);
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, Color32::from_rgb(248, 250, 252));
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(51, 65, 85);
-    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(51, 65, 85);
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.5, Color32::WHITE);
-    visuals.widgets.active.bg_fill = Color32::from_rgb(2, 132, 199);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.5, Color32::WHITE);
-    visuals.selection.bg_fill = Color32::from_rgb(2, 132, 199);
-    visuals.selection.stroke = Stroke::new(1.0, Color32::WHITE);
-    ui.style_mut().visuals = visuals;
+fn compute_toolbar_anchor(
+    sel: Rect,
+    full_rect: Rect,
+    toolbar_size: Vec2,
+    subbar_height: f32,
+    user_offset: Vec2,
+) -> (Pos2, bool) {
+    let needed_below = toolbar_size.y
+        + if subbar_height > 0.0 {
+            subbar_height + 6.0
+        } else {
+            0.0
+        };
+    let mut base_y = sel.max.y + 8.0;
+    let mut subbar_below;
+
+    if base_y + needed_below <= full_rect.max.y - 6.0 {
+        subbar_below = true;
+    } else if sel.min.y - 8.0 - needed_below >= full_rect.min.y + 6.0 {
+        base_y = sel.min.y - toolbar_size.y - 8.0;
+        subbar_below = false;
+    } else if sel.min.y - 8.0 - toolbar_size.y >= full_rect.min.y + 6.0 {
+        base_y = sel.min.y - toolbar_size.y - 8.0;
+        subbar_below = true;
+    } else {
+        base_y = (full_rect.max.y - toolbar_size.y - 12.0).max(full_rect.min.y + 6.0);
+        subbar_below = false;
+    }
+
+    let base_x = sel.max.x - toolbar_size.x;
+    let max_x = (full_rect.max.x - toolbar_size.x - 6.0).max(full_rect.min.x + 6.0);
+    let max_y = (full_rect.max.y - toolbar_size.y - 6.0).max(full_rect.min.y + 6.0);
+
+    let x = (base_x + user_offset.x).clamp(full_rect.min.x + 6.0, max_x);
+    let y = (base_y + user_offset.y).clamp(full_rect.min.y + 6.0, max_y);
+
+    if subbar_below
+        && subbar_height > 0.0
+        && y + toolbar_size.y + 6.0 + subbar_height > full_rect.max.y - 4.0
+    {
+        subbar_below = false;
+    }
+
+    (Pos2::new(x, y), subbar_below)
+}
+
+fn toggle_overlay_tool(overlay: &mut MonitorOverlay, target: OverlayTool) {
+    overlay.commit_pending_text();
+    overlay.tool = if overlay.tool == target {
+        OverlayTool::Region
+    } else {
+        target
+    };
+    if overlay.tool != OverlayTool::Select {
+        overlay.selected_annotation = None;
+    }
 }
 
 fn show_selection_toolbar(
@@ -1302,176 +1474,615 @@ fn show_selection_toolbar(
     full_rect: Rect,
 ) -> OverlayOutcome {
     let mut outcome = OverlayOutcome::None;
-    let toolbar_w = 620.0;
-    let toolbar_h = 72.0;
+    let est_toolbar_size = overlay
+        .last_toolbar_rect
+        .map(|r| r.size())
+        .unwrap_or(Vec2::new(570.0, 40.0));
+    let est_subbar_h = if overlay.tool.has_style_bar() {
+        overlay.last_subbar_rect.map(|r| r.height()).unwrap_or(38.0)
+    } else {
+        0.0
+    };
 
-    let mut pos = Pos2::new(sel.max.x - toolbar_w, sel.max.y + 8.0);
-    if pos.y + toolbar_h > full_rect.max.y - 6.0 {
-        pos.y = (sel.min.y - toolbar_h - 8.0).max(full_rect.min.y + 8.0);
-    }
-    pos.x = pos
-        .x
-        .clamp(full_rect.min.x + 6.0, (full_rect.max.x - toolbar_w - 6.0).max(full_rect.min.x));
+    let (pos, mut subbar_below) = compute_toolbar_anchor(
+        sel,
+        full_rect,
+        est_toolbar_size,
+        est_subbar_h,
+        overlay.toolbar_user_offset,
+    );
 
-    egui::Area::new(egui::Id::unique(("overlay_toolbar", overlay.monitor.id)))
+    let area_resp = egui::Area::new(egui::Id::unique(("overlay_toolbar", overlay.monitor.id)))
         .fixed_pos(pos)
         .order(egui::Order::Foreground)
         .show(ui.ctx(), |ui| {
-            apply_high_contrast_toolbar_visuals(ui);
-            Frame::NONE
-                .fill(Color32::from_rgba_unmultiplied(15, 23, 42, 245))
-                .stroke(Stroke::new(1.2, Color32::from_rgb(56, 189, 248)))
-                .corner_radius(CornerRadius::same(6))
-                .inner_margin(Margin::symmetric(10, 7))
-                .show(ui, |ui| {
-                    // Row 1: Vector annotation tools, palette, stroke size, undo/redo.
-                    ui.horizontal(|ui| {
-                        let tools = [
-                            (OverlayTool::Region, "选区"),
-                            (OverlayTool::Select, "移动"),
-                            (OverlayTool::Rectangle, "矩形"),
-                            (OverlayTool::Ellipse, "椭圆"),
-                            (OverlayTool::Arrow, "箭头"),
-                            (OverlayTool::Freehand, "画笔"),
-                            (OverlayTool::Mosaic, "马赛克"),
-                            (OverlayTool::Text, "文字"),
-                        ];
-                        for (tool, label) in tools {
-                            let selected = overlay.tool == tool;
-                            if ui.selectable_label(selected, label).clicked() {
-                                overlay.commit_pending_text();
-                                overlay.tool = tool;
-                                if tool != OverlayTool::Select {
-                                    overlay.selected_annotation = None;
+            apply_light_card_visuals(ui);
+            light_card_frame(Margin::symmetric(8, 5)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+
+                    // 1. Drag handle grip.
+                    let grip = toolbar_drag_grip(ui);
+                    if grip.dragged() {
+                        overlay.toolbar_user_offset += grip.drag_delta();
+                    }
+
+                    // 2. Shape tool (Rectangle / Ellipse toggle).
+                    let shape_active =
+                        matches!(overlay.tool, OverlayTool::Rectangle | OverlayTool::Ellipse);
+                    let shape_icon = if overlay.last_shape_tool == OverlayTool::Ellipse {
+                        IconKind::Ellipse
+                    } else {
+                        IconKind::Rectangle
+                    };
+                    if toolbar_icon_button(
+                        ui,
+                        shape_icon,
+                        shape_active,
+                        true,
+                        true,
+                        ButtonTone::Normal,
+                        "矩形 / 椭圆（再次点击返回调整选区）",
+                    )
+                    .clicked()
+                    {
+                        overlay.commit_pending_text();
+                        overlay.tool = if shape_active {
+                            OverlayTool::Region
+                        } else {
+                            overlay.last_shape_tool
+                        };
+                        overlay.selected_annotation = None;
+                    }
+
+                    // 3. Brush (Freehand).
+                    if toolbar_icon_button(
+                        ui,
+                        IconKind::Brush,
+                        overlay.tool == OverlayTool::Freehand,
+                        true,
+                        true,
+                        ButtonTone::Normal,
+                        "画笔",
+                    )
+                    .clicked()
+                    {
+                        toggle_overlay_tool(overlay, OverlayTool::Freehand);
+                    }
+
+                    // 4. Arrow.
+                    if toolbar_icon_button(
+                        ui,
+                        IconKind::Arrow,
+                        overlay.tool == OverlayTool::Arrow,
+                        true,
+                        true,
+                        ButtonTone::Normal,
+                        "箭头",
+                    )
+                    .clicked()
+                    {
+                        toggle_overlay_tool(overlay, OverlayTool::Arrow);
+                    }
+
+                    // 5. Text annotation.
+                    if toolbar_icon_button(
+                        ui,
+                        IconKind::Text,
+                        overlay.tool == OverlayTool::Text,
+                        true,
+                        true,
+                        ButtonTone::Normal,
+                        "文字标注",
+                    )
+                    .clicked()
+                    {
+                        toggle_overlay_tool(overlay, OverlayTool::Text);
+                    }
+
+                    // 6. Step number badge.
+                    if toolbar_icon_button(
+                        ui,
+                        IconKind::StepNumber,
+                        overlay.tool == OverlayTool::StepNumber,
+                        true,
+                        false,
+                        ButtonTone::Normal,
+                        "序号标注（点击依次生成 1, 2, 3…）",
+                    )
+                    .clicked()
+                    {
+                        toggle_overlay_tool(overlay, OverlayTool::StepNumber);
+                    }
+
+                    // 7. Mosaic.
+                    if toolbar_icon_button(
+                        ui,
+                        IconKind::Mosaic,
+                        overlay.tool == OverlayTool::Mosaic,
+                        true,
+                        true,
+                        ButtonTone::Normal,
+                        "马赛克",
+                    )
+                    .clicked()
+                    {
+                        toggle_overlay_tool(overlay, OverlayTool::Mosaic);
+                    }
+
+                    // 8. Eraser / Move / Clear.
+                    let eraser_group_active =
+                        matches!(overlay.tool, OverlayTool::Eraser | OverlayTool::Select);
+                    if toolbar_icon_button(
+                        ui,
+                        IconKind::Eraser,
+                        eraser_group_active,
+                        true,
+                        true,
+                        ButtonTone::Normal,
+                        "橡皮擦 / 移动标注 / 清空",
+                    )
+                    .clicked()
+                    {
+                        overlay.commit_pending_text();
+                        overlay.tool = if eraser_group_active {
+                            OverlayTool::Region
+                        } else {
+                            OverlayTool::Eraser
+                        };
+                        if overlay.tool != OverlayTool::Select {
+                            overlay.selected_annotation = None;
+                        }
+                    }
+
+                    toolbar_divider(ui);
+
+                    // 9-10. Undo / Redo.
+                    if toolbar_icon_button(
+                        ui,
+                        IconKind::Undo,
+                        false,
+                        overlay.annotations.can_undo(),
+                        false,
+                        ButtonTone::Normal,
+                        "撤销 (Ctrl+Z)",
+                    )
+                    .clicked()
+                    {
+                        overlay.annotations.undo();
+                    }
+                    if toolbar_icon_button(
+                        ui,
+                        IconKind::Redo,
+                        false,
+                        overlay.annotations.can_redo(),
+                        false,
+                        ButtonTone::Normal,
+                        "重做 (Ctrl+Shift+Z)",
+                    )
+                    .clicked()
+                    {
+                        overlay.annotations.redo();
+                    }
+
+                    toolbar_divider(ui);
+
+                    // 11-13. OCR (Text / Table / Formula).
+                    if toolbar_icon_button(
+                        ui,
+                        IconKind::OcrText,
+                        false,
+                        true,
+                        false,
+                        ButtonTone::Normal,
+                        "文字识别 (OCR)",
+                    )
+                    .clicked()
+                    {
+                        overlay.commit_pending_text();
+                        if let Some(baked) = overlay.crop_and_bake_selection(full_rect) {
+                            outcome = OverlayOutcome::RunOcr {
+                                image: baked,
+                                mode: OcrMode::Text,
+                            };
+                        }
+                    }
+                    if toolbar_icon_button(
+                        ui,
+                        IconKind::OcrTable,
+                        false,
+                        true,
+                        false,
+                        ButtonTone::Normal,
+                        "表格识别（转 Excel / Markdown）",
+                    )
+                    .clicked()
+                    {
+                        overlay.commit_pending_text();
+                        if let Some(baked) = overlay.crop_and_bake_selection(full_rect) {
+                            outcome = OverlayOutcome::RunOcr {
+                                image: baked,
+                                mode: OcrMode::Table,
+                            };
+                        }
+                    }
+                    if toolbar_icon_button(
+                        ui,
+                        IconKind::OcrFormula,
+                        false,
+                        true,
+                        false,
+                        ButtonTone::Normal,
+                        "公式识别（转 LaTeX / MathML）",
+                    )
+                    .clicked()
+                    {
+                        overlay.commit_pending_text();
+                        if let Some(baked) = overlay.crop_and_bake_selection(full_rect) {
+                            outcome = OverlayOutcome::RunOcr {
+                                image: baked,
+                                mode: OcrMode::Formula,
+                            };
+                        }
+                    }
+
+                    // 14. Pin.
+                    if toolbar_icon_button(
+                        ui,
+                        IconKind::Pin,
+                        false,
+                        true,
+                        false,
+                        ButtonTone::Normal,
+                        "贴图置顶 (P)",
+                    )
+                    .clicked()
+                    {
+                        overlay.commit_pending_text();
+                        if let Some(baked) = overlay.crop_and_bake_selection(full_rect) {
+                            outcome = OverlayOutcome::Pin(baked);
+                        }
+                    }
+
+                    // 15. Save PNG.
+                    if toolbar_icon_button(
+                        ui,
+                        IconKind::Save,
+                        false,
+                        true,
+                        false,
+                        ButtonTone::Normal,
+                        "保存为 PNG",
+                    )
+                    .clicked()
+                    {
+                        overlay.commit_pending_text();
+                        if let Some(baked) = overlay.crop_and_bake_selection(full_rect) {
+                            outcome = OverlayOutcome::SavePng(baked);
+                        }
+                    }
+
+                    toolbar_divider(ui);
+
+                    // 16. Cancel.
+                    if toolbar_icon_button(
+                        ui,
+                        IconKind::Cancel,
+                        false,
+                        true,
+                        false,
+                        ButtonTone::Danger,
+                        "取消截屏 (Esc)",
+                    )
+                    .clicked()
+                    {
+                        outcome = OverlayOutcome::Cancelled;
+                    }
+
+                    // 17. Copy.
+                    if toolbar_icon_button(
+                        ui,
+                        IconKind::Copy,
+                        false,
+                        true,
+                        false,
+                        ButtonTone::Primary,
+                        "复制到剪贴板 (Enter)",
+                    )
+                    .clicked()
+                    {
+                        overlay.commit_pending_text();
+                        if let Some(baked) = overlay.crop_and_bake_selection(full_rect) {
+                            outcome = OverlayOutcome::Copy(baked);
+                        }
+                    }
+                });
+            });
+        });
+
+    let main_rect = area_resp.response.rect;
+    overlay.last_toolbar_rect = Some(main_rect);
+
+    if overlay.tool.has_style_bar() {
+        let sub_h = overlay.last_subbar_rect.map(|r| r.height()).unwrap_or(38.0);
+        if subbar_below && main_rect.max.y + 6.0 + sub_h > full_rect.max.y - 4.0 {
+            subbar_below = false;
+        }
+        let sub_y = if subbar_below {
+            main_rect.max.y + 6.0
+        } else {
+            (main_rect.min.y - sub_h - 6.0).max(full_rect.min.y + 4.0)
+        };
+        let est_sub_w = overlay.last_subbar_rect.map(|r| r.width()).unwrap_or(280.0);
+        let sub_x = main_rect.min.x.clamp(
+            full_rect.min.x + 6.0,
+            (full_rect.max.x - est_sub_w - 6.0).max(full_rect.min.x + 6.0),
+        );
+        show_style_subbar(ui, overlay, Pos2::new(sub_x, sub_y));
+    } else {
+        overlay.last_subbar_rect = None;
+    }
+
+    outcome
+}
+
+fn show_style_subbar(ui: &mut egui::Ui, overlay: &mut MonitorOverlay, pos: Pos2) {
+    const PALETTE: [(ColorRgba, &str); 6] = [
+        (ColorRgba::RED, "红色"),
+        (ColorRgba::YELLOW, "黄色"),
+        (ColorRgba::GREEN, "绿色"),
+        (ColorRgba::BLUE, "蓝色"),
+        (ColorRgba::WHITE, "白色"),
+        (ColorRgba::BLACK, "黑色"),
+    ];
+
+    let sub_resp = egui::Area::new(egui::Id::unique(("overlay_subbar", overlay.monitor.id)))
+        .fixed_pos(pos)
+        .order(egui::Order::Foreground)
+        .show(ui.ctx(), |ui| {
+            apply_light_card_visuals(ui);
+            light_card_frame(Margin::symmetric(8, 5)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+
+                    match overlay.tool {
+                        OverlayTool::Rectangle | OverlayTool::Ellipse => {
+                            if subbar_pill_button(
+                                ui,
+                                IconKind::Rectangle,
+                                "矩形",
+                                overlay.tool == OverlayTool::Rectangle,
+                                true,
+                                false,
+                                "绘制矩形框",
+                            )
+                            .clicked()
+                            {
+                                overlay.tool = OverlayTool::Rectangle;
+                                overlay.last_shape_tool = OverlayTool::Rectangle;
+                            }
+                            if subbar_pill_button(
+                                ui,
+                                IconKind::Ellipse,
+                                "椭圆",
+                                overlay.tool == OverlayTool::Ellipse,
+                                true,
+                                false,
+                                "绘制椭圆 / 圆形",
+                            )
+                            .clicked()
+                            {
+                                overlay.tool = OverlayTool::Ellipse;
+                                overlay.last_shape_tool = OverlayTool::Ellipse;
+                            }
+                            toolbar_divider(ui);
+                            for (w, dot_r, tip) in
+                                [(2.0, 2.5, "细线"), (3.0, 4.0, "中线"), (5.0, 5.5, "粗线")]
+                            {
+                                let active = (overlay.stroke_width - w).abs() < 0.6;
+                                if size_dot_button(ui, dot_r, active, tip).clicked() {
+                                    overlay.stroke_width = w;
+                                }
+                            }
+                            toolbar_divider(ui);
+                            for (swatch, tip) in PALETTE {
+                                if color_swatch_button(
+                                    ui,
+                                    to_egui_color(swatch),
+                                    overlay.active_color == swatch,
+                                    tip,
+                                )
+                                .clicked()
+                                {
+                                    overlay.active_color = swatch;
                                 }
                             }
                         }
-
-                        ui.separator();
-
-                        for swatch in [
-                            ColorRgba::RED,
-                            ColorRgba::YELLOW,
-                            ColorRgba::GREEN,
-                            ColorRgba::BLUE,
-                            ColorRgba::WHITE,
-                            ColorRgba::BLACK,
-                        ] {
-                            let is_active = overlay.active_color == swatch;
-                            let (rect, resp) =
-                                ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
-                            ui.painter().rect_filled(
-                                rect,
-                                CornerRadius::same(3),
-                                to_egui_color(swatch),
-                            );
-                            let border = if is_active {
-                                Stroke::new(2.0, Color32::from_rgb(56, 189, 248))
-                            } else {
-                                Stroke::new(1.0, Color32::from_rgb(100, 116, 139))
-                            };
-                            ui.painter()
-                                .rect_stroke(rect, CornerRadius::same(3), border, StrokeKind::Inside);
-                            if resp.clicked() {
-                                overlay.active_color = swatch;
+                        OverlayTool::Freehand | OverlayTool::Arrow => {
+                            for (w, dot_r, tip) in
+                                [(2.0, 2.5, "细线"), (3.0, 4.0, "中线"), (5.0, 5.5, "粗线")]
+                            {
+                                let active = (overlay.stroke_width - w).abs() < 0.6;
+                                if size_dot_button(ui, dot_r, active, tip).clicked() {
+                                    overlay.stroke_width = w;
+                                }
+                            }
+                            toolbar_divider(ui);
+                            for (swatch, tip) in PALETTE {
+                                if color_swatch_button(
+                                    ui,
+                                    to_egui_color(swatch),
+                                    overlay.active_color == swatch,
+                                    tip,
+                                )
+                                .clicked()
+                                {
+                                    overlay.active_color = swatch;
+                                }
                             }
                         }
-
-                        ui.separator();
-
-                        for (w, label) in [(2.0, "细"), (4.0, "中"), (6.0, "粗")] {
-                            let active = (overlay.stroke_width - w).abs() < 0.5;
-                            if ui.selectable_label(active, label).clicked() {
-                                overlay.stroke_width = w;
-                                overlay.font_size = match label {
-                                    "细" => 15.0,
-                                    "中" => 20.0,
-                                    _ => 28.0,
-                                };
+                        OverlayTool::Text => {
+                            for (sz, dot_r, tip) in [
+                                (15.0, 2.5, "小字号 (15px)"),
+                                (20.0, 4.0, "中字号 (20px)"),
+                                (28.0, 5.5, "大字号 (28px)"),
+                            ] {
+                                let active = (overlay.font_size - sz).abs() < 1.0;
+                                if size_dot_button(ui, dot_r, active, tip).clicked() {
+                                    overlay.font_size = sz;
+                                }
+                            }
+                            toolbar_divider(ui);
+                            for (swatch, tip) in PALETTE {
+                                if color_swatch_button(
+                                    ui,
+                                    to_egui_color(swatch),
+                                    overlay.active_color == swatch,
+                                    tip,
+                                )
+                                .clicked()
+                                {
+                                    overlay.active_color = swatch;
+                                }
                             }
                         }
-                    });
-
-                    ui.add_space(4.0);
-
-                    // Row 2: Undo/Redo + Export / Copy / Pin / OCR / Cancel actions.
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(overlay.annotations.can_undo(), egui::Button::new("撤销"))
-                            .clicked()
-                        {
-                            overlay.annotations.undo();
+                        OverlayTool::StepNumber => {
+                            for (r, dot_r, tip) in [
+                                (11.0, 2.5, "小序号"),
+                                (13.0, 4.0, "中序号"),
+                                (17.0, 5.5, "大序号"),
+                            ] {
+                                let active = (overlay.step_radius - r).abs() < 0.6;
+                                if size_dot_button(ui, dot_r, active, tip).clicked() {
+                                    overlay.step_radius = r;
+                                }
+                            }
+                            toolbar_divider(ui);
+                            for (swatch, tip) in PALETTE {
+                                if color_swatch_button(
+                                    ui,
+                                    to_egui_color(swatch),
+                                    overlay.active_color == swatch,
+                                    tip,
+                                )
+                                .clicked()
+                                {
+                                    overlay.active_color = swatch;
+                                }
+                            }
                         }
-                        if ui
-                            .add_enabled(overlay.annotations.can_redo(), egui::Button::new("重做"))
-                            .clicked()
-                        {
-                            overlay.annotations.redo();
+                        OverlayTool::Mosaic => {
+                            ui.label(egui::RichText::new("马赛克").size(12.0));
+                            for (block, dot_r, tip) in [
+                                (8u32, 2.5, "细颗粒"),
+                                (12u32, 4.0, "中颗粒"),
+                                (20u32, 5.5, "粗颗粒"),
+                            ] {
+                                let active = overlay.mosaic_block_size == block;
+                                if size_dot_button(ui, dot_r, active, tip).clicked() {
+                                    overlay.mosaic_block_size = block;
+                                }
+                            }
                         }
-                        if ui
-                            .add_enabled(
-                                !overlay.annotations.items().is_empty(),
-                                egui::Button::new("清空"),
+                        OverlayTool::Eraser | OverlayTool::Select => {
+                            if subbar_pill_button(
+                                ui,
+                                IconKind::Eraser,
+                                "橡皮擦",
+                                overlay.tool == OverlayTool::Eraser,
+                                true,
+                                false,
+                                "点击或涂抹删除标注",
                             )
                             .clicked()
-                        {
-                            overlay.annotations.execute(AnnotationCommand::Clear);
-                            overlay.selected_annotation = None;
-                        }
-
-                        ui.separator();
-
-                        if ui.button("复制 (Enter)").clicked() {
-                            overlay.commit_pending_text();
-                            if let Some(baked) = overlay.crop_and_bake_selection(full_rect) {
-                                outcome = OverlayOutcome::Copy(baked);
+                            {
+                                overlay.tool = OverlayTool::Eraser;
+                                overlay.selected_annotation = None;
+                            }
+                            if subbar_pill_button(
+                                ui,
+                                IconKind::MoveCursor,
+                                "移动标注",
+                                overlay.tool == OverlayTool::Select,
+                                true,
+                                false,
+                                "拖拽移动标注，按 Delete 删除选中项",
+                            )
+                            .clicked()
+                            {
+                                overlay.tool = OverlayTool::Select;
+                            }
+                            toolbar_divider(ui);
+                            let has_items = !overlay.annotations.items().is_empty();
+                            if subbar_pill_button(
+                                ui,
+                                IconKind::ClearTrash,
+                                "清空全部",
+                                false,
+                                has_items,
+                                true,
+                                "清空当前全部标注（可撤销）",
+                            )
+                            .clicked()
+                            {
+                                overlay.annotations.execute(AnnotationCommand::Clear);
+                                overlay.selected_annotation = None;
                             }
                         }
-                        if ui.button("贴图 (P)").clicked() {
-                            overlay.commit_pending_text();
-                            if let Some(baked) = overlay.crop_and_bake_selection(full_rect) {
-                                outcome = OverlayOutcome::Pin(baked);
-                            }
-                        }
-                        if ui.button("保存 PNG").clicked() {
-                            overlay.commit_pending_text();
-                            if let Some(baked) = overlay.crop_and_bake_selection(full_rect) {
-                                outcome = OverlayOutcome::SavePng(baked);
-                            }
-                        }
-                        if ui.button("文字识别").clicked() {
-                            overlay.commit_pending_text();
-                            if let Some(baked) = overlay.crop_and_bake_selection(full_rect) {
-                                outcome = OverlayOutcome::RunOcr {
-                                    image: baked,
-                                    mode: OcrMode::Text,
-                                };
-                            }
-                        }
-                        if ui.button("表格识别").clicked() {
-                            overlay.commit_pending_text();
-                            if let Some(baked) = overlay.crop_and_bake_selection(full_rect) {
-                                outcome = OverlayOutcome::RunOcr {
-                                    image: baked,
-                                    mode: OcrMode::Table,
-                                };
-                            }
-                        }
-                        if ui.button("公式识别").clicked() {
-                            overlay.commit_pending_text();
-                            if let Some(baked) = overlay.crop_and_bake_selection(full_rect) {
-                                outcome = OverlayOutcome::RunOcr {
-                                    image: baked,
-                                    mode: OcrMode::Formula,
-                                };
-                            }
-                        }
-                        if ui.button("取消").clicked() {
-                            outcome = OverlayOutcome::Cancelled;
-                        }
-                    });
+                        OverlayTool::Region => {}
+                    }
                 });
+            });
         });
 
-    outcome
+    overlay.last_subbar_rect = Some(sub_resp.response.rect);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toolbar_places_below_when_space_available() {
+        let full = Rect::from_min_max(Pos2::ZERO, Pos2::new(1280.0, 720.0));
+        let sel = Rect::from_min_max(Pos2::new(200.0, 100.0), Pos2::new(800.0, 300.0));
+        let tb = Vec2::new(560.0, 40.0);
+        let (pos, below) = compute_toolbar_anchor(sel, full, tb, 38.0, Vec2::ZERO);
+        assert!(below);
+        assert_eq!(pos, Pos2::new(240.0, 308.0));
+    }
+
+    #[test]
+    fn toolbar_flips_above_near_bottom_edge() {
+        let full = Rect::from_min_max(Pos2::ZERO, Pos2::new(1280.0, 720.0));
+        let sel = Rect::from_min_max(Pos2::new(300.0, 300.0), Pos2::new(900.0, 680.0));
+        let tb = Vec2::new(560.0, 40.0);
+        let (pos, below) = compute_toolbar_anchor(sel, full, tb, 38.0, Vec2::ZERO);
+        assert!(!below);
+        assert_eq!(pos, Pos2::new(340.0, 252.0));
+    }
+
+    #[test]
+    fn toolbar_tucks_inside_for_fullscreen_selection() {
+        let full = Rect::from_min_max(Pos2::ZERO, Pos2::new(1280.0, 720.0));
+        let sel = full;
+        let tb = Vec2::new(560.0, 40.0);
+        let (pos, below) = compute_toolbar_anchor(sel, full, tb, 38.0, Vec2::ZERO);
+        assert!(!below);
+        assert_eq!(pos, Pos2::new(714.0, 668.0));
+    }
+
+    #[test]
+    fn toolbar_clamps_horizontally_and_with_drag_offset() {
+        let full = Rect::from_min_max(Pos2::ZERO, Pos2::new(1280.0, 720.0));
+        let sel = Rect::from_min_max(Pos2::new(10.0, 100.0), Pos2::new(200.0, 240.0));
+        let tb = Vec2::new(560.0, 40.0);
+        let (pos, below) = compute_toolbar_anchor(sel, full, tb, 0.0, Vec2::ZERO);
+        assert!(below);
+        assert_eq!(pos.x, 6.0);
+
+        let (dragged, _) =
+            compute_toolbar_anchor(sel, full, tb, 0.0, Vec2::new(5000.0, -5000.0));
+        assert_eq!(dragged, Pos2::new(714.0, 6.0));
+    }
 }

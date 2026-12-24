@@ -9,4 +9,6 @@ pub use command::{AnnotationCommand, AnnotationStack};
 pub use raster::{
     AnnotateError, RasterOptions, rasterize_annotations, rasterize_annotations_with_options,
 };
-pub use shape::{AnnotationId, AnnotationItem, AnnotationKind, StrokeStyle};
+pub use shape::{
+    AnnotationId, AnnotationItem, AnnotationKind, StrokeStyle, contrasting_label_color,
+};
