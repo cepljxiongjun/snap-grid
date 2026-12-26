@@ -13,6 +13,7 @@ use tracing::{debug, warn};
 pub struct AppConfig {
     pub use_vision_api: bool,
     pub ocr_enhance_image: bool,
+    pub dark_mode: bool,
     pub vision_config: VisionApiConfig,
 }
 
@@ -21,6 +22,7 @@ impl Default for AppConfig {
         Self {
             use_vision_api: false,
             ocr_enhance_image: true,
+            dark_mode: false,
             vision_config: VisionApiConfig::default(),
         }
     }

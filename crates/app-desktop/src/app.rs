@@ -1,15 +1,15 @@
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use core_annotate::{
-    AnnotationCommand, AnnotationItem, AnnotationKind, AnnotationStack, StrokeStyle,
-};
 use core_export::{ExportFormat, ExportPayload};
 use core_models::{
-    FormulaDisplayMode, ImageRegion, MonitorDescriptor, RecognizedDocument, RectI32,
+    FormulaDisplayMode, ImageRegion, MonitorDescriptor, RecognizedDocument,
 };
 use core_ocr::{OcrMode, OcrOptions, VisionApiConfig, VisionPreset};
-use egui::{ColorImage, TextureHandle, TextureOptions, Vec2};
+use egui::{
+    Align, Color32, ColorImage, CornerRadius, FontId, Frame, Layout, Margin, Pos2, Rect, RichText,
+    Sense, Shadow, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, Vec2,
+};
 use tracing::info;
 
 use crate::config::AppConfig;
@@ -19,6 +19,26 @@ use crate::overlay::{OverlayOutcome, OverlaySession};
 use crate::pin::{PinAction, PinManager};
 use crate::tray::{TrayAction, TrayHost, create_platform_tray};
 use crate::worker::{BackgroundWorker, WorkerCommand, WorkerEvent};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AppTab {
+    Workspace,
+    Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResultViewTab {
+    Edit,
+    Preview,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StatusTone {
+    Ok,
+    Busy,
+    Notice,
+    Error,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OcrLangPreset {
@@ -31,7 +51,7 @@ impl OcrLangPreset {
     fn label(self) -> &'static str {
         match self {
             Self::ZhAndEn => "中英双语融合（推荐）",
-            Self::EnOnly => "仅英文/编码数字 (en-US)",
+            Self::EnOnly => "仅英文与编号 (en-US)",
             Self::ZhOnly => "仅简体中文 (zh-Hans)",
         }
     }
@@ -45,6 +65,158 @@ impl OcrLangPreset {
     }
 }
 
+/// Apple macOS HIG semantic palette (supports both Apple Light and Apple Dark).
+#[derive(Clone, Copy)]
+struct ApplePalette {
+    dark: bool,
+    bg: Color32,
+    header_bg: Color32,
+    card: Color32,
+    surface: Color32,
+    track: Color32,
+    border: Color32,
+    border_strong: Color32,
+    text: Color32,
+    text_sub: Color32,
+    text_muted: Color32,
+    accent: Color32,
+    accent_soft: Color32,
+    green: Color32,
+    orange: Color32,
+    orange_bg: Color32,
+    orange_border: Color32,
+    red: Color32,
+    card_shadow: Color32,
+    thumb_shadow: Color32,
+}
+
+impl ApplePalette {
+    fn for_mode(dark: bool) -> Self {
+        if !dark {
+            // Apple macOS Light (Sonoma / Sequoia HIG)
+            Self {
+                dark: false,
+                bg: Color32::from_rgb(245, 245, 247),
+                header_bg: Color32::from_rgb(251, 251, 253),
+                card: Color32::WHITE,
+                surface: Color32::from_rgb(242, 242, 247),
+                track: Color32::from_rgb(232, 232, 237),
+                border: Color32::from_rgb(229, 229, 234),
+                border_strong: Color32::from_rgb(209, 209, 214),
+                text: Color32::from_rgb(29, 29, 31),
+                text_sub: Color32::from_rgb(110, 110, 115),
+                text_muted: Color32::from_rgb(142, 142, 147),
+                accent: Color32::from_rgb(0, 122, 255),
+                accent_soft: Color32::from_rgb(232, 242, 255),
+                green: Color32::from_rgb(36, 138, 61),
+                orange: Color32::from_rgb(178, 80, 0),
+                orange_bg: Color32::from_rgb(255, 247, 235),
+                orange_border: Color32::from_rgb(255, 214, 153),
+                red: Color32::from_rgb(255, 59, 48),
+                card_shadow: Color32::from_rgba_unmultiplied(0, 0, 0, 12),
+                thumb_shadow: Color32::from_rgba_unmultiplied(0, 0, 0, 22),
+            }
+        } else {
+            // Apple macOS Dark (Sonoma / Sequoia HIG)
+            Self {
+                dark: true,
+                bg: Color32::from_rgb(28, 28, 30),
+                header_bg: Color32::from_rgb(36, 36, 38),
+                card: Color32::from_rgb(44, 44, 46),
+                surface: Color32::from_rgb(31, 31, 33),
+                track: Color32::from_rgb(24, 24, 26),
+                border: Color32::from_rgb(56, 56, 58),
+                border_strong: Color32::from_rgb(72, 72, 74),
+                text: Color32::from_rgb(245, 245, 247),
+                text_sub: Color32::from_rgb(152, 152, 157),
+                text_muted: Color32::from_rgb(142, 142, 147),
+                accent: Color32::from_rgb(10, 132, 255),
+                accent_soft: Color32::from_rgba_unmultiplied(10, 132, 255, 46),
+                green: Color32::from_rgb(48, 209, 88),
+                orange: Color32::from_rgb(255, 159, 10),
+                orange_bg: Color32::from_rgba_unmultiplied(255, 159, 10, 32),
+                orange_border: Color32::from_rgba_unmultiplied(255, 159, 10, 96),
+                red: Color32::from_rgb(255, 69, 58),
+                card_shadow: Color32::from_rgba_unmultiplied(0, 0, 0, 48),
+                thumb_shadow: Color32::from_rgba_unmultiplied(0, 0, 0, 64),
+            }
+        }
+    }
+
+    fn clear_color(self) -> [f32; 4] {
+        [
+            self.bg.r() as f32 / 255.0,
+            self.bg.g() as f32 / 255.0,
+            self.bg.b() as f32 / 255.0,
+            1.0,
+        ]
+    }
+}
+
+fn apply_apple_theme(ctx: &egui::Context, dark: bool) {
+    let pal = ApplePalette::for_mode(dark);
+    let mut visuals = if dark {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
+
+    visuals.override_text_color = Some(pal.text);
+    visuals.panel_fill = pal.bg;
+    visuals.window_fill = pal.card;
+    visuals.extreme_bg_color = if dark {
+        Color32::from_rgb(24, 24, 26)
+    } else {
+        Color32::WHITE
+    };
+    visuals.faint_bg_color = pal.surface;
+    visuals.window_corner_radius = CornerRadius::same(12);
+    visuals.menu_corner_radius = CornerRadius::same(10);
+    visuals.window_stroke = Stroke::new(1.0, pal.border);
+
+    visuals.selection.bg_fill = pal.accent;
+    visuals.selection.stroke = Stroke::new(1.0, Color32::WHITE);
+
+    visuals.widgets.noninteractive.bg_fill = pal.card;
+    visuals.widgets.noninteractive.weak_bg_fill = pal.surface;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, pal.border);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, pal.text);
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(8);
+
+    visuals.widgets.inactive.bg_fill = if dark {
+        Color32::from_rgb(58, 58, 60)
+    } else {
+        Color32::WHITE
+    };
+    visuals.widgets.inactive.weak_bg_fill = pal.surface;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, pal.border_strong);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, pal.text);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
+
+    visuals.widgets.hovered.bg_fill = if dark {
+        Color32::from_rgb(72, 72, 74)
+    } else {
+        Color32::from_rgb(242, 242, 247)
+    };
+    visuals.widgets.hovered.weak_bg_fill = pal.surface;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, pal.accent);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, pal.text);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
+
+    visuals.widgets.active.bg_fill = pal.accent_soft;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.2, pal.accent);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.2, pal.accent);
+    visuals.widgets.active.corner_radius = CornerRadius::same(8);
+
+    ctx.set_visuals(visuals);
+
+    let mut style = (*ctx.global_style()).clone();
+    style.spacing.item_spacing = Vec2::new(8.0, 8.0);
+    style.spacing.button_padding = Vec2::new(11.0, 5.5);
+    style.spacing.interact_size.y = 28.0;
+    ctx.set_global_style(style);
+}
+
 /// Main `eframe` application state for `snap-grid`.
 pub struct SnapGridApp {
     worker: BackgroundWorker,
@@ -54,19 +226,23 @@ pub struct SnapGridApp {
     last_capture: Option<ImageRegion>,
     last_capture_texture: Option<TextureHandle>,
     last_document: Option<RecognizedDocument>,
+    table_skipped_reason: Option<String>,
     last_export_format: Option<ExportFormat>,
     last_export_preview: String,
+    active_tab: AppTab,
+    result_view_tab: ResultViewTab,
+    dark_mode: bool,
     ocr_lang_preset: OcrLangPreset,
     ocr_enhance_image: bool,
     use_vision_api: bool,
     vision_config: VisionApiConfig,
     show_api_key: bool,
-    annotations: AnnotationStack,
     overlay_session: OverlaySession,
     pin_manager: PinManager,
     pending_cjk_font: fonts::PendingCjkFont,
     cjk_font_loaded: bool,
     status_line: String,
+    status_tone: StatusTone,
     process_start: std::time::Instant,
     frames_rendered: u32,
     bench_startup: bool,
@@ -81,17 +257,18 @@ impl SnapGridApp {
         mut pending_cjk_font: fonts::PendingCjkFont,
     ) -> Self {
         let wgpu_ready_ms = process_start.elapsed().as_millis();
-        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+
+        let t_cfg = std::time::Instant::now();
+        let saved = AppConfig::load();
+        let cfg_ms = t_cfg.elapsed().as_millis();
+
+        apply_apple_theme(&cc.egui_ctx, saved.dark_mode);
 
         // CJK font bytes were prefetched in parallel with winit/wgpu init; install immediately
         // if ready (with a brief 25 ms grace window so Frame 1 renders Chinese without flicker).
         let t_font = std::time::Instant::now();
         let cjk_font_loaded = pending_cjk_font.poll_install(&cc.egui_ctx, 25);
         let font_ms = t_font.elapsed().as_millis();
-
-        let t_cfg = std::time::Instant::now();
-        let saved = AppConfig::load();
-        let cfg_ms = t_cfg.elapsed().as_millis();
 
         let t_worker = std::time::Instant::now();
         let worker = BackgroundWorker::spawn(cc.egui_ctx.clone());
@@ -118,17 +295,6 @@ impl SnapGridApp {
             "Startup breakdown before frame 1"
         );
 
-        let status_line = format!(
-            "就绪 | OCR: {} | 托盘: {} | 热键: {}",
-            if saved.use_vision_api {
-                "通义千问 Qwen-VL"
-            } else {
-                worker.ocr_engine_name()
-            },
-            tray.backend_name(),
-            hotkeys.backend_name()
-        );
-
         let bench_startup = std::env::var_os("SNAPGRID_BENCH_STARTUP").is_some();
         let bench_capture = std::env::var_os("SNAPGRID_BENCH_CAPTURE").is_some();
 
@@ -140,19 +306,23 @@ impl SnapGridApp {
             last_capture: None,
             last_capture_texture: None,
             last_document: None,
+            table_skipped_reason: None,
             last_export_format: None,
             last_export_preview: String::new(),
+            active_tab: AppTab::Workspace,
+            result_view_tab: ResultViewTab::Edit,
+            dark_mode: saved.dark_mode,
             ocr_lang_preset: OcrLangPreset::ZhAndEn,
             ocr_enhance_image: saved.ocr_enhance_image,
             use_vision_api: saved.use_vision_api,
             vision_config: saved.vision_config,
             show_api_key: false,
-            annotations: AnnotationStack::new(),
             overlay_session: OverlaySession::new(),
             pin_manager: PinManager::new(),
             pending_cjk_font,
             cjk_font_loaded,
-            status_line,
+            status_line: "就绪 · 按 Ctrl+Shift+A 随时截屏，或按 Ctrl+V 粘贴剪贴板图片".to_owned(),
+            status_tone: StatusTone::Ok,
             process_start,
             frames_rendered: 0,
             bench_startup,
@@ -161,19 +331,48 @@ impl SnapGridApp {
         }
     }
 
-    fn save_config(&mut self) {
+    fn set_status(&mut self, tone: StatusTone, msg: impl Into<String>) {
+        self.status_tone = tone;
+        self.status_line = msg.into();
+    }
+
+    fn save_config(&mut self, quiet: bool) {
         let cfg = AppConfig {
             use_vision_api: self.use_vision_api,
             ocr_enhance_image: self.ocr_enhance_image,
+            dark_mode: self.dark_mode,
             vision_config: self.vision_config.clone(),
         };
         match cfg.save() {
             Ok(path) => {
-                self.status_line = format!("配置已保存至 {}", path.display());
+                if !quiet {
+                    self.set_status(StatusTone::Ok, format!("配置已保存至 {}", path.display()));
+                }
             }
             Err(err) => {
-                self.status_line = format!("保存配置失败：{err}");
+                self.set_status(StatusTone::Error, format!("保存配置失败：{err}"));
             }
+        }
+    }
+
+    fn toggle_theme(&mut self, ctx: &egui::Context, dark: bool) {
+        if self.dark_mode != dark {
+            self.dark_mode = dark;
+            apply_apple_theme(ctx, dark);
+            self.save_config(true);
+        }
+    }
+
+    fn active_engine_short_label(&self) -> String {
+        if self.use_vision_api {
+            let model = self.vision_config.model.trim();
+            if model.is_empty() {
+                "通义千问 Vision".to_owned()
+            } else {
+                format!("通义千问 · {model}")
+            }
+        } else {
+            "本地双语增强 OCR".to_owned()
         }
     }
 
@@ -188,6 +387,7 @@ impl SnapGridApp {
             TextureOptions::LINEAR,
         ));
         self.last_capture = Some(region);
+        self.table_skipped_reason = None;
     }
 
     fn default_save_path(subdir_preferred: &str, ext: &str) -> PathBuf {
@@ -216,33 +416,42 @@ impl SnapGridApp {
         while let Some(event) = self.worker.try_recv() {
             match event {
                 WorkerEvent::MonitorsListed(monitors) => {
-                    self.status_line = format!("检测到 {} 台显示器", monitors.len());
                     self.monitors = monitors;
                 }
                 WorkerEvent::Captured(region) => {
-                    self.status_line = format!(
-                        "已捕获 {}×{} 像素（缩放 {:.2}x）",
-                        region.width, region.height, region.scale_factor
+                    self.set_status(
+                        StatusTone::Ok,
+                        format!(
+                            "已获取 {} × {} px 截图（DPI {:.0}%）",
+                            region.width,
+                            region.height,
+                            region.scale_factor * 100.0
+                        ),
                     );
                     self.set_last_capture(ctx, region);
+                    self.active_tab = AppTab::Workspace;
                 }
                 WorkerEvent::OverlaySnapshotReady(prepared) => {
                     let count = prepared.monitors.len();
                     let capture_ms = prepared.capture_ms;
                     self.overlay_session
                         .open_with_prepared_snapshot(ctx, prepared);
-                    self.status_line = format!(
-                        "已冻结 {count} 台显示器（抓帧 {capture_ms}ms）— 拖拽鼠标框选，支持标注、贴图与识别，Esc 取消"
+                    self.set_status(
+                        StatusTone::Ok,
+                        format!("已冻结 {count} 台显示器（抓帧 {capture_ms}ms）"),
                     );
                 }
                 WorkerEvent::ClipboardCopied(msg) => {
-                    self.status_line = msg;
+                    self.set_status(StatusTone::Ok, msg);
                 }
                 WorkerEvent::PngSaved(path) => {
-                    self.status_line = format!("PNG 已保存至 {}", path.display());
+                    self.set_status(StatusTone::Ok, format!("图片已保存至 {}", path.display()));
                 }
                 WorkerEvent::XlsxSaved(path) => {
-                    self.status_line = format!("Excel (.xlsx) 已保存至 {}", path.display());
+                    self.set_status(
+                        StatusTone::Ok,
+                        format!("Excel (.xlsx) 已导出至 {}", path.display()),
+                    );
                 }
                 WorkerEvent::OcrCompleted {
                     engine_name,
@@ -256,8 +465,26 @@ impl SnapGridApp {
                         document: document.clone(),
                         format: default_fmt,
                     });
+                    self.table_skipped_reason = None;
                     self.last_document = Some(document);
-                    self.status_line = format!("识别完成（{engine_name}），可在右侧二次校对");
+                    self.result_view_tab = ResultViewTab::Edit;
+                    self.active_tab = AppTab::Workspace;
+                    self.set_status(StatusTone::Ok, format!("识别完成（{engine_name}）"));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                WorkerEvent::OcrTableSkipped {
+                    engine_name,
+                    reason,
+                } => {
+                    self.table_skipped_reason = Some(reason.clone());
+                    self.last_document = None;
+                    self.last_export_preview.clear();
+                    self.active_tab = AppTab::Workspace;
+                    self.set_status(
+                        StatusTone::Notice,
+                        format!("已跳过表格识别（{engine_name}）：{reason}"),
+                    );
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
@@ -266,13 +493,16 @@ impl SnapGridApp {
                     self.last_export_preview = match payload {
                         ExportPayload::Text(text) => text,
                         ExportPayload::Binary(bytes) => {
-                            format!("[{format:?} 二进制数据：{} 字节]", bytes.len())
+                            format!("[{} 二进制数据：{} 字节]", export_format_label(format), bytes.len())
                         }
                     };
-                    self.status_line = format!("已生成 {format:?} 导出预览");
+                    self.set_status(
+                        StatusTone::Ok,
+                        format!("已生成 {} 导出内容", export_format_label(format)),
+                    );
                 }
                 WorkerEvent::Error(err) => {
-                    self.status_line = format!("错误：{err}");
+                    self.set_status(StatusTone::Error, err);
                 }
             }
         }
@@ -286,10 +516,12 @@ impl SnapGridApp {
                 TrayAction::ToggleMainWindow => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                    self.status_line = "已从系统托盘恢复主窗口".to_owned();
+                    self.set_status(StatusTone::Ok, "已恢复主窗口");
                 }
                 TrayAction::OpenSettings => {
-                    self.status_line = "打开设置（预留入口）".to_owned();
+                    self.active_tab = AppTab::Settings;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
                 TrayAction::Quit => {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -308,9 +540,9 @@ impl SnapGridApp {
                 HotkeyAction::ToggleLastPin => {
                     if let Some(region) = self.last_capture.clone() {
                         let id = self.pin_manager.add_pin(region);
-                        self.status_line = format!("已置顶贴图 #{id}");
+                        self.set_status(StatusTone::Ok, format!("已置顶贴图 #{id}"));
                     } else {
-                        self.status_line = "请先截取区域后再贴图".to_owned();
+                        self.set_status(StatusTone::Notice, "请先截取或粘贴图片后再贴图");
                     }
                 }
             }
@@ -321,7 +553,7 @@ impl SnapGridApp {
         match outcome {
             OverlayOutcome::None => {}
             OverlayOutcome::Cancelled => {
-                self.status_line = "已取消截屏".to_owned();
+                self.set_status(StatusTone::Ok, "已取消截屏");
             }
             OverlayOutcome::Copy(region) => {
                 self.worker.send(WorkerCommand::CopyImage(region.clone()));
@@ -330,8 +562,10 @@ impl SnapGridApp {
             OverlayOutcome::Pin(region) => {
                 let id = self.pin_manager.add_pin(region.clone());
                 self.set_last_capture(ctx, region);
-                self.status_line =
-                    format!("已贴图 #{id}（滚轮缩放，Ctrl+滚轮调透明度，拖拽移动）");
+                self.set_status(
+                    StatusTone::Ok,
+                    format!("已置顶贴图 #{id}（滚轮缩放，Ctrl+滚轮调透明度）"),
+                );
             }
             OverlayOutcome::SavePng(region) => {
                 let path = Self::default_save_path("Pictures", "png");
@@ -380,19 +614,20 @@ impl SnapGridApp {
         } else {
             None
         };
+        self.table_skipped_reason = None;
         self.worker.send(WorkerCommand::RunOcr {
             image,
             options,
             vision_config,
         });
-        self.status_line = format!("正在后台执行 {}...", ocr_mode_label(mode));
+        self.set_status(StatusTone::Busy, format!("正在执行{}...", ocr_mode_label(mode)));
     }
 
     fn trigger_ocr(&mut self, mode: OcrMode) {
-        let image = self.last_capture.clone().unwrap_or_else(|| {
-            ImageRegion::from_rgba(64, 64, vec![255; 64 * 64 * 4], None, 1.0)
-                .expect("valid synthetic buffer")
-        });
+        let Some(image) = self.last_capture.clone() else {
+            self.set_status(StatusTone::Notice, "请先截屏或按 Ctrl+V 粘贴图片后再识别");
+            return;
+        };
         self.dispatch_ocr(image, mode);
     }
 
@@ -403,8 +638,931 @@ impl SnapGridApp {
                 format,
             });
         } else {
-            self.status_line = "请先执行文字 / 表格 / 公式识别后再导出".to_owned();
+            self.set_status(StatusTone::Notice, "请先执行文字、表格或公式识别后再导出");
         }
+    }
+
+    fn render_header(&mut self, ui: &mut Ui, ctx: &egui::Context, pal: ApplePalette) {
+        let frame = Frame::NONE
+            .fill(pal.header_bg)
+            .inner_margin(Margin::symmetric(18, 10))
+            .stroke(Stroke::new(1.0, pal.border));
+
+        egui::Panel::top("apple_header")
+            .frame(frame)
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    // Left: Apple squircle app icon + brand + Segmented Control
+                    paint_apple_app_icon(ui, pal);
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new("SnapGrid")
+                            .size(15.5)
+                            .strong()
+                            .color(pal.text),
+                    );
+                    apple_pill_badge(ui, pal, "v0.3.5", pal.surface, pal.text_muted);
+
+                    ui.add_space(14.0);
+                    apple_segmented_control(
+                        ui,
+                        pal,
+                        &[(AppTab::Workspace, "工作台"), (AppTab::Settings, "设置")],
+                        &mut self.active_tab,
+                    );
+
+                    // Right: Primary Apple Blue CTA + subtle toolbar actions + Light/Dark toggle
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+
+                        let theme_label = if self.dark_mode { "浅色" } else { "深色" };
+                        if apple_secondary_button(ui, pal, theme_label, true)
+                            .on_hover_text("切换浅色 / 深色外观")
+                            .clicked()
+                        {
+                            self.toggle_theme(ctx, !self.dark_mode);
+                        }
+
+                        if self.pin_manager.count() > 0
+                            && apple_secondary_button(
+                                ui,
+                                pal,
+                                &format!("关闭贴图 ({})", self.pin_manager.count()),
+                                true,
+                            )
+                            .clicked()
+                        {
+                            self.pin_manager.close_all();
+                        }
+
+                        if apple_secondary_button(ui, pal, "截主屏", true).clicked() {
+                            self.worker.send(WorkerCommand::CapturePrimary);
+                            self.set_status(StatusTone::Busy, "正在捕获主显示器...");
+                        }
+
+                        if apple_secondary_button(ui, pal, "粘贴  Ctrl+V", true).clicked() {
+                            self.worker.send(WorkerCommand::PasteImageFromClipboard);
+                            self.set_status(StatusTone::Busy, "正在从剪贴板读取图片...");
+                        }
+
+                        if apple_primary_button(ui, pal, "冻结截屏  Ctrl+Shift+A").clicked() {
+                            self.worker.send(WorkerCommand::CaptureAllForOverlay);
+                            self.set_status(StatusTone::Busy, "正在冻结屏幕...");
+                        }
+                    });
+                });
+            });
+    }
+
+    fn render_footer(&self, ui: &mut Ui, pal: ApplePalette) {
+        let frame = Frame::NONE
+            .fill(pal.header_bg)
+            .inner_margin(Margin::symmetric(18, 6))
+            .stroke(Stroke::new(1.0, pal.border));
+
+        egui::Panel::bottom("apple_footer")
+            .frame(frame)
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let dot_color = match self.status_tone {
+                        StatusTone::Ok => pal.green,
+                        StatusTone::Busy => pal.accent,
+                        StatusTone::Notice => pal.orange,
+                        StatusTone::Error => pal.red,
+                    };
+                    let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                    ui.painter().circle_filled(dot_rect.center(), 3.5, dot_color);
+                    ui.label(RichText::new(&self.status_line).size(12.0).color(pal.text_sub));
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        let hk_text = if self.hotkeys.is_native_active() {
+                            "全局热键已启用"
+                        } else {
+                            "热键模拟模式"
+                        };
+                        let tray_text = if self.tray.is_active() {
+                            "托盘已就绪"
+                        } else {
+                            "无托盘环境"
+                        };
+                        ui.label(RichText::new(hk_text).size(11.5).color(pal.text_muted));
+                        ui.label(RichText::new("·").size(11.5).color(pal.border_strong));
+                        ui.label(RichText::new(tray_text).size(11.5).color(pal.text_muted));
+                        if !self.cjk_font_loaded {
+                            ui.label(RichText::new("·").size(11.5).color(pal.border_strong));
+                            ui.label(RichText::new("系统默认字体").size(11.5).color(pal.text_muted));
+                        }
+                    });
+                });
+            });
+    }
+
+    fn render_workspace(&mut self, ui: &mut Ui, ctx: &egui::Context, pal: ApplePalette) {
+        let avail = ui.available_size();
+        let gutter = 14.0;
+        let left_w = ((avail.x - gutter) * 0.45).clamp(320.0, 560.0);
+        let right_w = (avail.x - gutter - left_w).max(340.0);
+        let card_h = (avail.y - 4.0).max(360.0);
+
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gutter;
+
+            // Left Sheet: Capture Preview Stage
+            ui.allocate_ui_with_layout(
+                Vec2::new(left_w, card_h),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    apple_card_frame(pal, Margin::ZERO).show(ui, |ui| {
+                        ui.set_min_size(Vec2::new(left_w - 2.0, card_h - 2.0));
+                        self.render_capture_card(ui, ctx, pal);
+                    });
+                },
+            );
+
+            // Right Sheet: Recognition & Export Studio
+            ui.allocate_ui_with_layout(
+                Vec2::new(right_w, card_h),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    apple_card_frame(pal, Margin::ZERO).show(ui, |ui| {
+                        ui.set_min_size(Vec2::new(right_w - 2.0, card_h - 2.0));
+                        self.render_result_card(ui, pal);
+                    });
+                },
+            );
+        });
+    }
+
+    fn render_capture_card(&mut self, ui: &mut Ui, ctx: &egui::Context, pal: ApplePalette) {
+        // Card Header
+        Frame::NONE
+            .inner_margin(Margin::symmetric(16, 12))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("截图预览").size(14.0).strong().color(pal.text));
+                    if let Some(region) = &self.last_capture {
+                        apple_pill_badge(
+                            ui,
+                            pal,
+                            &format!(
+                                "{} × {} · {:.0}%",
+                                region.width,
+                                region.height,
+                                region.scale_factor * 100.0
+                            ),
+                            pal.surface,
+                            pal.text_sub,
+                        );
+                    }
+
+                    let has_capture = self.last_capture.is_some();
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if apple_secondary_button(ui, pal, "存储", has_capture).clicked()
+                            && let Some(region) = self.last_capture.clone()
+                        {
+                            let path = Self::default_save_path("Pictures", "png");
+                            self.worker.send(WorkerCommand::SavePng { image: region, path });
+                        }
+                        if apple_secondary_button(ui, pal, "贴图", has_capture).clicked()
+                            && let Some(region) = self.last_capture.clone()
+                        {
+                            let id = self.pin_manager.add_pin(region);
+                            self.set_status(StatusTone::Ok, format!("已置顶贴图 #{id}"));
+                        }
+                        if apple_secondary_button(ui, pal, "拷贝", has_capture).clicked()
+                            && let Some(region) = self.last_capture.clone()
+                        {
+                            self.worker.send(WorkerCommand::CopyImage(region));
+                        }
+                    });
+                });
+            });
+
+        hairline_divider(ui, pal);
+
+        // Preview Stage (occupies remaining height minus docked bottom OCR bar)
+        let stage_h = (ui.available_height() - 56.0).max(180.0);
+        Frame::NONE
+            .inner_margin(Margin::same(14))
+            .show(ui, |ui| {
+                Frame::NONE
+                    .fill(pal.surface)
+                    .corner_radius(CornerRadius::same(10))
+                    .stroke(Stroke::new(1.0, pal.border))
+                    .inner_margin(Margin::same(14))
+                    .show(ui, |ui| {
+                        let inner_h = (stage_h - 56.0).max(150.0);
+                        ui.set_min_size(Vec2::new(ui.available_width(), inner_h));
+
+                        if let (Some(region), Some(tex)) =
+                            (&self.last_capture, &self.last_capture_texture)
+                        {
+                            let max_w = ui.available_width().max(120.0);
+                            let max_h = inner_h.max(140.0);
+                            let aspect = region.width as f32 / region.height.max(1) as f32;
+                            let mut draw_w = max_w;
+                            let mut draw_h = draw_w / aspect;
+                            if draw_h > max_h {
+                                draw_h = max_h;
+                                draw_w = draw_h * aspect;
+                            }
+                            ui.with_layout(
+                                Layout::centered_and_justified(egui::Direction::TopDown),
+                                |ui| {
+                                    ui.image((tex.id(), Vec2::new(draw_w, draw_h)));
+                                },
+                            );
+                        } else {
+                            ui.vertical_centered(|ui| {
+                                ui.add_space((inner_h * 0.22).max(16.0));
+                                paint_empty_viewfinder_icon(ui, pal);
+                                ui.add_space(10.0);
+                                ui.label(
+                                    RichText::new("开始你的截屏或识别")
+                                        .size(15.0)
+                                        .strong()
+                                        .color(pal.text),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new("按 Ctrl+Shift+A 冻结框选，或按 Ctrl+V 粘贴剪贴板图片")
+                                        .size(12.5)
+                                        .color(pal.text_sub),
+                                );
+                                ui.add_space(14.0);
+                                ui.horizontal(|ui| {
+                                    let btn_row_w = 210.0;
+                                    let pad = ((ui.available_width() - btn_row_w) * 0.5).max(0.0);
+                                    ui.add_space(pad);
+                                    if apple_primary_button(ui, pal, "立即截屏").clicked() {
+                                        self.worker.send(WorkerCommand::CaptureAllForOverlay);
+                                        self.set_status(StatusTone::Busy, "正在冻结屏幕...");
+                                    }
+                                    if apple_secondary_button(ui, pal, "演示标注画布", true).clicked() {
+                                        self.overlay_session.open_synthetic_demo(ctx);
+                                        ctx.request_repaint();
+                                        self.set_status(
+                                            StatusTone::Ok,
+                                            "已打开离线演示画布（可体验框选、序号与强隐私马赛克）",
+                                        );
+                                    }
+                                });
+                            });
+                        }
+                    });
+            });
+
+        // Bottom Docked Quick OCR Action Bar
+        hairline_divider(ui, pal);
+        Frame::NONE
+            .fill(pal.header_bg)
+            .inner_margin(Margin::symmetric(14, 10))
+            .corner_radius(CornerRadius {
+                nw: 0,
+                ne: 0,
+                sw: 12,
+                se: 12,
+            })
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let engine_chip = self.active_engine_short_label();
+                    if apple_accent_chip_button(ui, pal, &engine_chip)
+                        .on_hover_text("点击切换 OCR 引擎或配置通义千问 API")
+                        .clicked()
+                    {
+                        self.active_tab = AppTab::Settings;
+                    }
+
+                    let has_capture = self.last_capture.is_some();
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if apple_secondary_button(ui, pal, "公式识别", has_capture).clicked() {
+                            self.trigger_ocr(OcrMode::Formula);
+                        }
+                        if apple_primary_button_enabled(ui, pal, "表格识别", has_capture).clicked()
+                        {
+                            self.trigger_ocr(OcrMode::Table);
+                        }
+                        if apple_secondary_button(ui, pal, "文字识别", has_capture).clicked() {
+                            self.trigger_ocr(OcrMode::Text);
+                        }
+                    });
+                });
+            });
+    }
+
+    fn render_result_card(&mut self, ui: &mut Ui, pal: ApplePalette) {
+        let mut save_xlsx_table = None;
+        let is_table = matches!(self.last_document, Some(RecognizedDocument::Table(_)));
+
+        // Card Header
+        Frame::NONE
+            .inner_margin(Margin::symmetric(16, 10))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("识别与导出").size(14.0).strong().color(pal.text));
+                    ui.add_space(6.0);
+                    apple_segmented_control(
+                        ui,
+                        pal,
+                        &[
+                            (ResultViewTab::Edit, "校对编辑"),
+                            (ResultViewTab::Preview, "导出预览"),
+                        ],
+                        &mut self.result_view_tab,
+                    );
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if is_table {
+                            if apple_green_button(ui, pal, "导出 .xlsx").clicked()
+                                && let Some(RecognizedDocument::Table(t)) = &self.last_document
+                            {
+                                save_xlsx_table = Some(t.clone());
+                            }
+                            if apple_secondary_button(ui, pal, "+ 列", true).clicked()
+                                && let Some(RecognizedDocument::Table(t)) =
+                                    self.last_document.as_mut()
+                            {
+                                t.add_col();
+                            }
+                            if apple_secondary_button(ui, pal, "+ 行", true).clicked()
+                                && let Some(RecognizedDocument::Table(t)) =
+                                    self.last_document.as_mut()
+                            {
+                                t.add_row();
+                            }
+                        }
+                    });
+                });
+            });
+
+        hairline_divider(ui, pal);
+
+        // Card Body
+        let body_h = (ui.available_height() - 56.0).max(180.0);
+        Frame::NONE
+            .inner_margin(Margin::same(16))
+            .show(ui, |ui| {
+                ui.set_min_size(Vec2::new(ui.available_width(), (body_h - 32.0).max(160.0)));
+
+                if let Some(reason) = self.table_skipped_reason.clone() {
+                    // Clean Apple Orange/Amber Non-Table Skipped Callout
+                    ui.add_space(28.0);
+                    Frame::NONE
+                        .fill(pal.orange_bg)
+                        .stroke(Stroke::new(1.0, pal.orange_border))
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(Margin::same(20))
+                        .show(ui, |ui| {
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    RichText::new("未检测到表格结构，已自动跳过表格识别")
+                                        .size(14.5)
+                                        .strong()
+                                        .color(pal.orange),
+                                );
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{reason}。普通文字、代码或单行截图不会被强行拼凑为残缺表格。"
+                                    ))
+                                    .size(12.5)
+                                    .color(pal.text_sub),
+                                );
+                                ui.add_space(14.0);
+                                ui.horizontal(|ui| {
+                                    let pad = ((ui.available_width() - 220.0) * 0.5).max(0.0);
+                                    ui.add_space(pad);
+                                    if apple_primary_button(ui, pal, "改用「文字识别」").clicked() {
+                                        self.trigger_ocr(OcrMode::Text);
+                                    }
+                                    if apple_secondary_button(ui, pal, "重新截屏", true).clicked() {
+                                        self.worker.send(WorkerCommand::CaptureAllForOverlay);
+                                    }
+                                });
+                            });
+                        });
+                } else if self.result_view_tab == ResultViewTab::Preview {
+                    if self.last_export_preview.is_empty() {
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(48.0);
+                            ui.label(
+                                RichText::new("暂无导出预览，请先完成识别或点击下方格式切换")
+                                    .size(13.0)
+                                    .color(pal.text_muted),
+                            );
+                        });
+                    } else {
+                        Frame::NONE
+                            .fill(pal.surface)
+                            .stroke(Stroke::new(1.0, pal.border))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::same(12))
+                            .show(ui, |ui| {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("apple_export_preview_scroll")
+                                    .max_height((body_h - 68.0).max(140.0))
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            egui::TextEdit::multiline(&mut self.last_export_preview)
+                                                .font(FontId::monospace(12.5))
+                                                .desired_width(f32::INFINITY)
+                                                .frame(Frame::NONE),
+                                        );
+                                    });
+                            });
+                    }
+                } else {
+                    match self.last_document.as_mut() {
+                        Some(RecognizedDocument::Table(table)) => {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "表格校对 · {} 行 × {} 列（点击单元格直接编辑）",
+                                        table.rows, table.cols
+                                    ))
+                                    .size(12.5)
+                                    .color(pal.text_sub),
+                                );
+                            });
+                            ui.add_space(6.0);
+                            egui::ScrollArea::both()
+                                .id_salt("apple_table_proofread_scroll")
+                                .max_height((body_h - 72.0).max(150.0))
+                                .show(ui, |ui| {
+                                    egui::Grid::new("apple_table_proofread_grid")
+                                        .striped(true)
+                                        .spacing([6.0, 6.0])
+                                        .show(ui, |ui| {
+                                            for r in 0..table.rows {
+                                                for c in 0..table.cols {
+                                                    let cell_text = table.cell_text_mut(r, c);
+                                                    let mut edit = egui::TextEdit::singleline(cell_text)
+                                                        .desired_width(116.0);
+                                                    if r == 0 {
+                                                        edit = edit.font(FontId::proportional(13.0));
+                                                    }
+                                                    ui.add(edit);
+                                                }
+                                                ui.end_row();
+                                            }
+                                        });
+                                });
+                        }
+                        Some(RecognizedDocument::Formula(formula)) => {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("LaTeX 公式校对")
+                                        .size(13.0)
+                                        .strong()
+                                        .color(pal.text),
+                                );
+                                ui.add_space(8.0);
+                                let prev = formula.display_mode;
+                                apple_segmented_control(
+                                    ui,
+                                    pal,
+                                    &[
+                                        (FormulaDisplayMode::Block, "块级 ($$)"),
+                                        (FormulaDisplayMode::Inline, "行内 ($)"),
+                                    ],
+                                    &mut formula.display_mode,
+                                );
+                                if formula.display_mode != prev {
+                                    formula.mathml = None;
+                                }
+                            });
+                            ui.add_space(8.0);
+                            let resp = ui.add(
+                                egui::TextEdit::multiline(&mut formula.latex)
+                                    .desired_rows(7)
+                                    .desired_width(f32::INFINITY)
+                                    .code_editor(),
+                            );
+                            if resp.changed() {
+                                formula.mathml = None;
+                                formula.typst = None;
+                            }
+                        }
+                        Some(RecognizedDocument::PlainText(text)) => {
+                            ui.label(
+                                RichText::new(format!("识别文本校对 · {} 字符", text.chars().count()))
+                                    .size(12.5)
+                                    .color(pal.text_sub),
+                            );
+                            ui.add_space(6.0);
+                            egui::ScrollArea::vertical()
+                                .id_salt("apple_text_proofread_scroll")
+                                .max_height((body_h - 72.0).max(150.0))
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::TextEdit::multiline(text)
+                                            .desired_rows(10)
+                                            .desired_width(f32::INFINITY),
+                                    );
+                                });
+                        }
+                        Some(RecognizedDocument::Mixed(blocks)) => {
+                            ui.label(
+                                RichText::new(format!("混合文档：包含 {} 个识别块", blocks.len()))
+                                    .size(13.0)
+                                    .color(pal.text_sub),
+                            );
+                        }
+                        None => {
+                            ui.add_space(12.0);
+                            ui.label(
+                                RichText::new("工作流指南")
+                                    .size(12.0)
+                                    .strong()
+                                    .color(pal.text_muted),
+                            );
+                            ui.add_space(8.0);
+                            apple_feature_row(
+                                ui,
+                                pal,
+                                "表格",
+                                "智能表格识别与 Excel 导出",
+                                "自动识别是否包含表格，非表格截图自动跳过；支持单元格校对与 .xlsx 导出",
+                            );
+                            ui.add_space(8.0);
+                            apple_feature_row(
+                                ui,
+                                pal,
+                                "公式",
+                                "数学公式一键转 LaTeX / Word MathML",
+                                "识别结果可直接粘贴至 Word 公式编辑器、Markdown 或 Typst",
+                            );
+                            ui.add_space(8.0);
+                            apple_feature_row(
+                                ui,
+                                pal,
+                                "标注",
+                                "强隐私马赛克 · 矢量序号 · 多屏贴图",
+                                "截屏浮条支持实时不透明像素化马赛克，彻底遮挡底层敏感字符",
+                            );
+                        }
+                    }
+                }
+            });
+
+        if let Some(table) = save_xlsx_table {
+            let path = Self::default_save_path("Documents", "xlsx");
+            self.worker.send(WorkerCommand::SaveXlsx { table, path });
+        }
+
+        // Bottom Docked Export Format Strip
+        hairline_divider(ui, pal);
+        Frame::NONE
+            .fill(pal.header_bg)
+            .inner_margin(Margin::symmetric(14, 10))
+            .corner_radius(CornerRadius {
+                nw: 0,
+                ne: 0,
+                sw: 12,
+                se: 12,
+            })
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for (fmt, label) in [
+                        (ExportFormat::Markdown, "Markdown"),
+                        (ExportFormat::Html, "HTML"),
+                        (ExportFormat::Latex, "LaTeX"),
+                        (ExportFormat::MathMl, "Word MathML"),
+                        (ExportFormat::Typst, "Typst"),
+                    ] {
+                        let active = self.last_export_format == Some(fmt);
+                        if apple_format_pill(ui, pal, label, active).clicked() {
+                            self.result_view_tab = ResultViewTab::Preview;
+                            self.trigger_export(fmt);
+                        }
+                    }
+
+                    let has_text = !self.last_export_preview.is_empty();
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let copy_label = self
+                            .last_export_format
+                            .map(|f| format!("拷贝 {}", export_format_label(f)))
+                            .unwrap_or_else(|| "拷贝结果".to_owned());
+                        if apple_primary_button_enabled(ui, pal, &copy_label, has_text).clicked() {
+                            if self.last_export_format == Some(ExportFormat::Html) {
+                                self.worker.send(WorkerCommand::CopyHtml {
+                                    html: self.last_export_preview.clone(),
+                                    alt_text: self.last_export_preview.clone(),
+                                });
+                            } else {
+                                self.worker
+                                    .send(WorkerCommand::CopyText(self.last_export_preview.clone()));
+                            }
+                        }
+                    });
+                });
+            });
+    }
+
+    fn render_settings(&mut self, ui: &mut Ui, ctx: &egui::Context, pal: ApplePalette) {
+        egui::ScrollArea::vertical()
+            .id_salt("apple_settings_scroll")
+            .show(ui, |ui| {
+                let max_w = 760.0_f32.min(ui.available_width());
+                let side_pad = ((ui.available_width() - max_w) * 0.5).max(0.0);
+
+                ui.horizontal(|ui| {
+                    ui.add_space(side_pad);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(max_w, ui.available_height()),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.y = 14.0;
+
+                            // Section 1: OCR Engine (macOS System Settings grouped sheet)
+                            apple_settings_section_header(
+                                ui,
+                                pal,
+                                "OCR 识别引擎",
+                                "支持本地离线双语增强 OCR 与阿里云百炼通义千问 Qwen-VL 视觉模型",
+                            );
+                            apple_card_frame(pal, Margin::same(16)).show(ui, |ui| {
+                                ui.set_min_width(max_w - 34.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("当前引擎").size(13.5).color(pal.text),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        apple_segmented_control(
+                                            ui,
+                                            pal,
+                                            &[
+                                                (false, "本地双语增强 OCR"),
+                                                (true, "通义千问 Qwen-VL / API"),
+                                            ],
+                                            &mut self.use_vision_api,
+                                        );
+                                    });
+                                });
+
+                                ui.add_space(8.0);
+                                hairline_divider(ui, pal);
+                                ui.add_space(8.0);
+
+                                if !self.use_vision_api {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new("识别语言").size(13.0).color(pal.text_sub),
+                                        );
+                                        ui.add_space(8.0);
+                                        for preset in [
+                                            OcrLangPreset::ZhAndEn,
+                                            OcrLangPreset::EnOnly,
+                                            OcrLangPreset::ZhOnly,
+                                        ] {
+                                            let active = self.ocr_lang_preset == preset;
+                                            if apple_format_pill(ui, pal, preset.label(), active)
+                                                .clicked()
+                                            {
+                                                self.ocr_lang_preset = preset;
+                                            }
+                                        }
+                                    });
+                                    ui.add_space(6.0);
+                                    ui.checkbox(
+                                        &mut self.ocr_enhance_image,
+                                        "开启图像增强预处理（3× 放大 / 深色反转 / 去色边锐化，大幅提升编号与小字准确率）",
+                                    );
+                                } else {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new("快捷预设").size(13.0).color(pal.text_sub),
+                                        );
+                                        ui.add_space(6.0);
+                                        for preset in VisionPreset::ALL {
+                                            let selected = self.vision_config.model
+                                                == preset.model()
+                                                && self.vision_config.endpoint == preset.endpoint();
+                                            if apple_format_pill(ui, pal, preset.label(), selected)
+                                                .clicked()
+                                            {
+                                                self.vision_config.apply_preset(preset);
+                                            }
+                                        }
+                                    });
+
+                                    ui.add_space(10.0);
+                                    egui::Grid::new("apple_vision_settings_grid")
+                                        .num_columns(2)
+                                        .spacing([12.0, 8.0])
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new("接口地址").size(13.0).color(pal.text_sub),
+                                            );
+                                            ui.add(
+                                                egui::TextEdit::singleline(
+                                                    &mut self.vision_config.endpoint,
+                                                )
+                                                .desired_width(540.0),
+                                            );
+                                            ui.end_row();
+
+                                            ui.label(
+                                                RichText::new("模型名称").size(13.0).color(pal.text_sub),
+                                            );
+                                            ui.add(
+                                                egui::TextEdit::singleline(
+                                                    &mut self.vision_config.model,
+                                                )
+                                                .desired_width(280.0),
+                                            );
+                                            ui.end_row();
+
+                                            ui.label(
+                                                RichText::new("API Key").size(13.0).color(pal.text_sub),
+                                            );
+                                            ui.horizontal(|ui| {
+                                                ui.add(
+                                                    egui::TextEdit::singleline(
+                                                        &mut self.vision_config.api_key,
+                                                    )
+                                                    .password(!self.show_api_key)
+                                                    .hint_text("支持 Ctrl+V 粘贴 DashScope sk-...（Ollama 可留空）")
+                                                    .desired_width(360.0),
+                                                );
+                                                if apple_secondary_button(
+                                                    ui,
+                                                    pal,
+                                                    if self.show_api_key { "隐藏" } else { "显示" },
+                                                    true,
+                                                )
+                                                .clicked()
+                                                {
+                                                    self.show_api_key = !self.show_api_key;
+                                                }
+                                            });
+                                            ui.end_row();
+                                        });
+                                }
+
+                                ui.add_space(10.0);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if apple_primary_button(ui, pal, "保存配置").clicked() {
+                                        self.save_config(false);
+                                    }
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "配置文件：{}",
+                                            AppConfig::config_path().display()
+                                        ))
+                                        .size(11.5)
+                                        .color(pal.text_muted),
+                                    );
+                                });
+                            });
+
+                            // Section 2: Appearance & Global Shortcuts (2-column macOS cards)
+                            ui.columns(2, |cols| {
+                                // Left: Shortcuts + Appearance
+                                apple_settings_section_header(
+                                    &mut cols[0],
+                                    pal,
+                                    "外观与全局快捷键",
+                                    "随时在任意应用上触发截屏或识别",
+                                );
+                                apple_card_frame(pal, Margin::same(14)).show(&mut cols[0], |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new("界面外观").size(13.0).color(pal.text));
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            let mut dark = self.dark_mode;
+                                            apple_segmented_control(
+                                                ui,
+                                                pal,
+                                                &[(false, "浅色"), (true, "深色")],
+                                                &mut dark,
+                                            );
+                                            if dark != self.dark_mode {
+                                                self.toggle_theme(ctx, dark);
+                                            }
+                                        });
+                                    });
+                                    ui.add_space(6.0);
+                                    hairline_divider(ui, pal);
+                                    ui.add_space(6.0);
+                                    for binding in self.hotkeys.bindings() {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(hotkey_action_label(binding.action))
+                                                    .size(13.0)
+                                                    .color(pal.text),
+                                            );
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    apple_keycap(ui, pal, &binding.shortcut);
+                                                },
+                                            );
+                                        });
+                                        ui.add_space(2.0);
+                                    }
+                                });
+
+                                // Right: Displays & System Integration
+                                apple_settings_section_header(
+                                    &mut cols[1],
+                                    pal,
+                                    "显示器与系统集成",
+                                    "多屏 HiDPI 坐标与原生抓屏状态",
+                                );
+                                apple_card_frame(pal, Margin::same(14)).show(&mut cols[1], |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "已连接显示器（{}）",
+                                                self.monitors.len()
+                                            ))
+                                            .size(13.0)
+                                            .strong()
+                                            .color(pal.text),
+                                        );
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if apple_secondary_button(ui, pal, "刷新", true).clicked() {
+                                                self.worker.send(WorkerCommand::ListMonitors);
+                                            }
+                                        });
+                                    });
+                                    ui.add_space(6.0);
+                                    if self.monitors.is_empty() {
+                                        ui.label(
+                                            RichText::new("暂未检测到显示器，点击「刷新」重试")
+                                                .size(12.0)
+                                                .color(pal.text_muted),
+                                        );
+                                    } else {
+                                        for m in &self.monitors {
+                                            Frame::NONE
+                                                .fill(pal.surface)
+                                                .corner_radius(CornerRadius::same(8))
+                                                .inner_margin(Margin::symmetric(10, 7))
+                                                .show(ui, |ui| {
+                                                    ui.horizontal(|ui| {
+                                                        ui.vertical(|ui| {
+                                                            ui.spacing_mut().item_spacing.y = 1.0;
+                                                            ui.label(
+                                                                RichText::new(&m.name)
+                                                                    .size(12.5)
+                                                                    .strong()
+                                                                    .color(pal.text),
+                                                            );
+                                                            ui.label(
+                                                                RichText::new(format!(
+                                                                    "{} × {} px · 缩放 {:.0}%",
+                                                                    m.bounds.width,
+                                                                    m.bounds.height,
+                                                                    m.safe_scale_factor() * 100.0
+                                                                ))
+                                                                .size(11.5)
+                                                                .color(pal.text_sub),
+                                                            );
+                                                        });
+                                                        if m.is_primary {
+                                                            ui.with_layout(
+                                                                Layout::right_to_left(Align::Center),
+                                                                |ui| {
+                                                                    apple_pill_badge(
+                                                                        ui,
+                                                                        pal,
+                                                                        "主屏",
+                                                                        pal.accent_soft,
+                                                                        pal.accent,
+                                                                    );
+                                                                },
+                                                            );
+                                                        }
+                                                    });
+                                                });
+                                            ui.add_space(4.0);
+                                        }
+                                    }
+                                    ui.add_space(4.0);
+                                    hairline_divider(ui, pal);
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "本地引擎：{}",
+                                            self.worker.ocr_engine_name()
+                                        ))
+                                        .size(11.5)
+                                        .color(pal.text_muted),
+                                    );
+                                });
+                            });
+                        },
+                    );
+                });
+            });
     }
 }
 
@@ -417,6 +1575,17 @@ fn ocr_mode_label(mode: OcrMode) -> &'static str {
     }
 }
 
+fn export_format_label(format: ExportFormat) -> &'static str {
+    match format {
+        ExportFormat::Markdown => "Markdown",
+        ExportFormat::Html => "HTML",
+        ExportFormat::Xlsx => "Excel (.xlsx)",
+        ExportFormat::Latex => "LaTeX",
+        ExportFormat::MathMl => "Word MathML",
+        ExportFormat::Typst => "Typst",
+    }
+}
+
 fn hotkey_action_label(action: HotkeyAction) -> &'static str {
     match action {
         HotkeyAction::CaptureRegion => "冻结截屏",
@@ -426,9 +1595,282 @@ fn hotkey_action_label(action: HotkeyAction) -> &'static str {
     }
 }
 
+// ============================================================================
+// Apple macOS HIG Pure-Vector & Styled Widget Primitives
+// ============================================================================
+
+fn apple_card_frame(pal: ApplePalette, margin: Margin) -> Frame {
+    Frame::NONE
+        .fill(pal.card)
+        .stroke(Stroke::new(1.0, pal.border))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(margin)
+        .shadow(Shadow {
+            offset: [0, 2],
+            blur: 10,
+            spread: 0,
+            color: pal.card_shadow,
+        })
+}
+
+fn hairline_divider(ui: &mut Ui, pal: ApplePalette) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().rect_filled(rect, CornerRadius::ZERO, pal.border);
+}
+
+fn apple_settings_section_header(ui: &mut Ui, pal: ApplePalette, title: &str, subtitle: &str) {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.label(RichText::new(title).size(14.5).strong().color(pal.text));
+        ui.label(RichText::new(subtitle).size(12.0).color(pal.text_sub));
+    });
+}
+
+fn apple_pill_badge(ui: &mut Ui, _pal: ApplePalette, text: &str, bg: Color32, fg: Color32) {
+    Frame::NONE
+        .fill(bg)
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(8, 2))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).size(11.0).color(fg));
+        });
+}
+
+fn apple_keycap(ui: &mut Ui, pal: ApplePalette, shortcut: &str) {
+    Frame::NONE
+        .fill(pal.surface)
+        .stroke(Stroke::new(1.0, pal.border_strong))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(8, 2))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(shortcut)
+                    .font(FontId::monospace(11.5))
+                    .color(pal.text_sub),
+            );
+        });
+}
+
+fn apple_segmented_control<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    pal: ApplePalette,
+    items: &[(T, &str)],
+    current: &mut T,
+) {
+    Frame::NONE
+        .fill(pal.track)
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(Margin::same(2))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for &(val, label) in items {
+                    let active = *current == val;
+                    let fill = if active { pal.card } else { Color32::TRANSPARENT };
+                    let text_color = if active { pal.text } else { pal.text_sub };
+                    let mut frame = Frame::NONE
+                        .fill(fill)
+                        .corner_radius(CornerRadius::same(7))
+                        .inner_margin(Margin::symmetric(12, 4));
+                    if active {
+                        frame = frame.shadow(Shadow {
+                            offset: [0, 1],
+                            blur: 4,
+                            spread: 0,
+                            color: pal.thumb_shadow,
+                        });
+                    }
+                    let resp = frame
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(label).size(12.5).color(text_color),
+                                )
+                                .selectable(false),
+                            )
+                        })
+                        .response
+                        .interact(Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if resp.clicked() {
+                        *current = val;
+                    }
+                }
+            });
+        });
+}
+
+fn apple_primary_button(ui: &mut Ui, pal: ApplePalette, label: &str) -> egui::Response {
+    apple_primary_button_enabled(ui, pal, label, true)
+}
+
+fn apple_primary_button_enabled(
+    ui: &mut Ui,
+    pal: ApplePalette,
+    label: &str,
+    enabled: bool,
+) -> egui::Response {
+    let fill = if enabled {
+        pal.accent
+    } else if pal.dark {
+        Color32::from_rgb(58, 58, 60)
+    } else {
+        Color32::from_rgb(209, 209, 214)
+    };
+    let fg = if enabled {
+        Color32::WHITE
+    } else {
+        pal.text_muted
+    };
+    let btn = egui::Button::new(RichText::new(label).size(12.5).color(fg))
+        .fill(fill)
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(8));
+    ui.add_enabled(enabled, btn)
+        .on_hover_cursor(if enabled {
+            egui::CursorIcon::PointingHand
+        } else {
+            egui::CursorIcon::Default
+        })
+}
+
+fn apple_green_button(ui: &mut Ui, pal: ApplePalette, label: &str) -> egui::Response {
+    let btn = egui::Button::new(RichText::new(label).size(12.5).color(Color32::WHITE))
+        .fill(pal.green)
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(8));
+    ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn apple_secondary_button(
+    ui: &mut Ui,
+    pal: ApplePalette,
+    label: &str,
+    enabled: bool,
+) -> egui::Response {
+    let fill = if pal.dark {
+        Color32::from_rgb(56, 56, 58)
+    } else {
+        Color32::WHITE
+    };
+    let fg = if enabled { pal.text } else { pal.text_muted };
+    let btn = egui::Button::new(RichText::new(label).size(12.5).color(fg))
+        .fill(fill)
+        .stroke(Stroke::new(1.0, pal.border_strong))
+        .corner_radius(CornerRadius::same(8));
+    ui.add_enabled(enabled, btn)
+        .on_hover_cursor(if enabled {
+            egui::CursorIcon::PointingHand
+        } else {
+            egui::CursorIcon::Default
+        })
+}
+
+fn apple_accent_chip_button(ui: &mut Ui, pal: ApplePalette, label: &str) -> egui::Response {
+    let btn = egui::Button::new(RichText::new(label).size(12.0).color(pal.accent))
+        .fill(pal.accent_soft)
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(12));
+    ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn apple_format_pill(
+    ui: &mut Ui,
+    pal: ApplePalette,
+    label: &str,
+    active: bool,
+) -> egui::Response {
+    let fill = if active {
+        pal.accent_soft
+    } else {
+        Color32::TRANSPARENT
+    };
+    let fg = if active { pal.accent } else { pal.text_sub };
+    let stroke = if active {
+        Stroke::new(1.0, pal.accent)
+    } else {
+        Stroke::new(1.0, pal.border)
+    };
+    let btn = egui::Button::new(RichText::new(label).size(12.0).color(fg))
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(CornerRadius::same(14));
+    ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn apple_feature_row(
+    ui: &mut Ui,
+    pal: ApplePalette,
+    badge: &str,
+    title: &str,
+    desc: &str,
+) {
+    Frame::NONE
+        .fill(pal.surface)
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                apple_pill_badge(ui, pal, badge, pal.accent_soft, pal.accent);
+                ui.add_space(4.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.label(RichText::new(title).size(13.0).strong().color(pal.text));
+                    ui.label(RichText::new(desc).size(12.0).color(pal.text_sub));
+                });
+            });
+        });
+}
+
+fn paint_apple_app_icon(ui: &mut Ui, pal: ApplePalette) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(7), pal.accent);
+    let inner = rect.shrink(5.5);
+    let stroke = Stroke::new(1.4, Color32::WHITE);
+    p.rect_stroke(inner, CornerRadius::same(2), stroke, StrokeKind::Middle);
+    let mid_x = inner.center().x;
+    let mid_y = inner.center().y;
+    let grid_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 200));
+    p.line_segment(
+        [Pos2::new(mid_x, inner.min.y), Pos2::new(mid_x, inner.max.y)],
+        grid_stroke,
+    );
+    p.line_segment(
+        [Pos2::new(inner.min.x, mid_y), Pos2::new(inner.max.x, mid_y)],
+        grid_stroke,
+    );
+}
+
+fn paint_empty_viewfinder_icon(ui: &mut Ui, pal: ApplePalette) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(52.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(14), pal.accent_soft);
+    let c = rect.center();
+    let r = 13.0;
+    let arm = 5.5;
+    let s = Stroke::new(2.0, pal.accent);
+    let corners = [
+        (Pos2::new(c.x - r, c.y - r), Vec2::new(arm, 0.0), Vec2::new(0.0, arm)),
+        (Pos2::new(c.x + r, c.y - r), Vec2::new(-arm, 0.0), Vec2::new(0.0, arm)),
+        (Pos2::new(c.x - r, c.y + r), Vec2::new(arm, 0.0), Vec2::new(0.0, -arm)),
+        (Pos2::new(c.x + r, c.y + r), Vec2::new(-arm, 0.0), Vec2::new(0.0, -arm)),
+    ];
+    for (pt, dx, dy) in corners {
+        p.line_segment([pt, pt + dx], s);
+        p.line_segment([pt, pt + dy], s);
+    }
+    p.rect_stroke(
+        Rect::from_center_size(c, Vec2::splat(11.0)),
+        CornerRadius::same(2),
+        Stroke::new(1.6, pal.accent),
+        StrokeKind::Middle,
+    );
+}
+
 impl eframe::App for SnapGridApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        [0.06, 0.09, 0.16, 1.0]
+        ApplePalette::for_mode(self.dark_mode).clear_color()
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -454,8 +1896,7 @@ impl eframe::App for SnapGridApp {
         self.drain_events(&ctx);
 
         // When the fullscreen frozen overlay is active, skip laying out and repainting the
-        // heavy main window panels on every pointer movement so selection & annotation stay
-        // silky-smooth at full monitor refresh rate.
+        // main window on every pointer movement so selection & annotation stay silky-smooth.
         if self.overlay_session.is_active() {
             let overlay_outcome = self.overlay_session.show(&ctx);
             let closed = !matches!(overlay_outcome, OverlayOutcome::None);
@@ -481,446 +1922,27 @@ impl eframe::App for SnapGridApp {
             return;
         }
 
-        // 全局 Ctrl+V：当前未聚焦文字输入框时，直接从系统剪贴板粘贴图片用于预览 / 贴图 / OCR。
-        // 当聚焦输入框（如 API Key、URL、表格单元格）时，由 eframe `clipboard` 特性原生处理文字粘贴。
+        // Global Ctrl+V: when not editing a text input, paste an image directly from clipboard.
         if !ctx.egui_wants_keyboard_input()
             && ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::V))
         {
             self.worker.send(WorkerCommand::PasteImageFromClipboard);
-            self.status_line = "正在从剪贴板读取图片...".to_owned();
+            self.set_status(StatusTone::Busy, "正在从剪贴板读取图片...");
         }
 
-        egui::Panel::top("top_bar").show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.heading("SnapGrid");
-                ui.separator();
-                if ui.button("冻结截屏").clicked() {
-                    self.worker.send(WorkerCommand::CaptureAllForOverlay);
-                    self.status_line = "正在抓取全部显示器以进入冻结选区模式...".to_owned();
-                }
-                if ui.button("粘贴图片 (Ctrl+V)").clicked() {
-                    self.worker.send(WorkerCommand::PasteImageFromClipboard);
-                    self.status_line = "正在从剪贴板读取图片...".to_owned();
-                }
-                if ui.button("演示遮罩").clicked() {
-                    self.overlay_session.open_synthetic_demo(&ctx);
-                    ctx.request_repaint();
-                    self.status_line = "已打开离线演示画布（可测试框选、放大镜与矢量标注）".to_owned();
-                }
-                if ui.button("刷新显示器").clicked() {
-                    self.worker.send(WorkerCommand::ListMonitors);
-                }
-                if ui.button("截取主屏").clicked() {
-                    self.worker.send(WorkerCommand::CapturePrimary);
-                }
-                ui.separator();
-                let has_capture = self.last_capture.is_some();
-                if ui
-                    .add_enabled(has_capture, egui::Button::new("复制图片"))
-                    .clicked()
-                    && let Some(region) = self.last_capture.clone()
-                {
-                    self.worker.send(WorkerCommand::CopyImage(region));
-                }
-                if ui
-                    .add_enabled(has_capture, egui::Button::new("贴图置顶"))
-                    .clicked()
-                    && let Some(region) = self.last_capture.clone()
-                {
-                    let id = self.pin_manager.add_pin(region);
-                    self.status_line = format!("已置顶贴图 #{id}");
-                }
-                if ui
-                    .add_enabled(has_capture, egui::Button::new("保存 PNG"))
-                    .clicked()
-                    && let Some(region) = self.last_capture.clone()
-                {
-                    let path = Self::default_save_path("Pictures", "png");
-                    self.worker.send(WorkerCommand::SavePng {
-                        image: region,
-                        path,
-                    });
-                }
-                if self.pin_manager.count() > 0
-                    && ui
-                        .button(format!("关闭全部贴图 ({})", self.pin_manager.count()))
-                        .clicked()
-                {
-                    self.pin_manager.close_all();
-                }
+        let pal = ApplePalette::for_mode(self.dark_mode);
+        self.render_header(ui, &ctx, pal);
+        self.render_footer(ui, pal);
+
+        let central_frame = Frame::NONE
+            .fill(pal.bg)
+            .inner_margin(Margin::symmetric(16, 14));
+        egui::CentralPanel::default()
+            .frame(central_frame)
+            .show(ui, |ui| match self.active_tab {
+                AppTab::Workspace => self.render_workspace(ui, &ctx, pal),
+                AppTab::Settings => self.render_settings(ui, &ctx, pal),
             });
-        });
-
-        egui::Panel::bottom("status_bar").show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(format!("状态：{}", self.status_line));
-                ui.separator();
-                ui.label(format!(
-                    "中文字体：{} | 贴图：{} | 托盘：{}({}) | 热键：{}({})",
-                    if self.cjk_font_loaded { "已加载" } else { "默认" },
-                    self.pin_manager.count(),
-                    self.tray.backend_name(),
-                    if self.tray.is_active() { "已启用" } else { "未启用" },
-                    self.hotkeys.backend_name(),
-                    if self.hotkeys.is_native_active() {
-                        "已注册"
-                    } else {
-                        "模拟"
-                    }
-                ));
-            });
-        });
-
-        egui::CentralPanel::default().show(ui, |ui| {
-            ui.columns(2, |columns| {
-                // 左侧栏：截图预览 + 多显示器信息 + 全局快捷键/标注状态
-                columns[0].group(|ui| {
-                    ui.strong("最新截图预览");
-                    if let (Some(region), Some(tex)) =
-                        (&self.last_capture, &self.last_capture_texture)
-                    {
-                        ui.label(format!(
-                            "尺寸：{} × {} px | DPI 缩放：{:.2}x",
-                            region.width, region.height, region.scale_factor
-                        ));
-                        let max_w = ui.available_width().max(120.0);
-                        let max_h = 220.0;
-                        let aspect = region.width as f32 / region.height.max(1) as f32;
-                        let mut draw_w = max_w;
-                        let mut draw_h = draw_w / aspect;
-                        if draw_h > max_h {
-                            draw_h = max_h;
-                            draw_w = draw_h * aspect;
-                        }
-                        ui.image((tex.id(), Vec2::new(draw_w, draw_h)));
-                    } else {
-                        ui.label("暂无截图。点击顶部「冻结截屏」或「演示遮罩」，也可按 Ctrl+Shift+A 开始框选。");
-                    }
-                });
-
-                columns[0].add_space(8.0);
-
-                columns[0].group(|ui| {
-                    ui.strong("已检测显示器（多屏 / HiDPI）");
-                    if self.monitors.is_empty() {
-                        ui.label("尚未获取显示器列表，点击「刷新显示器」查询。");
-                    } else {
-                        for m in &self.monitors {
-                            let (lw, lh) = m.logical_size();
-                            ui.label(format!(
-                                "#{} {} — {}×{} px（逻辑 {:.0}×{:.0} @ {},{}, {:.0}%{}）",
-                                m.id,
-                                m.name,
-                                m.bounds.width,
-                                m.bounds.height,
-                                lw,
-                                lh,
-                                m.bounds.x,
-                                m.bounds.y,
-                                m.safe_scale_factor() * 100.0,
-                                if m.is_primary { "，主屏" } else { "" }
-                            ));
-                        }
-                    }
-                });
-
-                columns[0].add_space(8.0);
-
-                columns[0].group(|ui| {
-                    ui.strong("全局快捷键与标注栈自检");
-                    ui.label(format!(
-                        "标注项：{} | 可撤销：{} | 可重做：{}",
-                        self.annotations.items().len(),
-                        self.annotations.undo_len(),
-                        self.annotations.redo_len()
-                    ));
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button("添加示例矩形").clicked() {
-                            let id = self.annotations.allocate_id();
-                            self.annotations.execute(AnnotationCommand::Add(
-                                AnnotationItem::new(
-                                    id,
-                                    AnnotationKind::Rectangle {
-                                        bounds: RectI32::new(16, 16, 120, 80),
-                                        stroke: StrokeStyle::default(),
-                                    },
-                                ),
-                            ));
-                        }
-                        if ui
-                            .add_enabled(self.annotations.can_undo(), egui::Button::new("撤销"))
-                            .clicked()
-                        {
-                            self.annotations.undo();
-                        }
-                        if ui
-                            .add_enabled(self.annotations.can_redo(), egui::Button::new("重做"))
-                            .clicked()
-                        {
-                            self.annotations.redo();
-                        }
-                        if ui.button("模拟热键截屏").clicked() {
-                            self.hotkeys.simulate(HotkeyAction::CaptureRegion);
-                        }
-                        if ui.button("模拟托盘截屏").clicked() {
-                            self.tray.trigger_for_test(TrayAction::StartRegionCapture);
-                        }
-                    });
-                    for binding in self.hotkeys.bindings() {
-                        ui.small(format!(
-                            "{}：{}",
-                            hotkey_action_label(binding.action),
-                            binding.shortcut
-                        ));
-                    }
-                });
-
-                // 右侧栏：OCR 识别 + 表格/公式二次校对编辑器 + 多格式导出
-                columns[1].group(|ui| {
-                    ui.strong(format!(
-                        "OCR 识别与二次校对（{}）",
-                        if self.use_vision_api {
-                            "通义千问 Qwen-VL 视觉 OCR"
-                        } else {
-                            self.worker.ocr_engine_name()
-                        }
-                    ));
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("引擎：");
-                        ui.selectable_value(&mut self.use_vision_api, false, "本地增强 OCR");
-                        ui.selectable_value(
-                            &mut self.use_vision_api,
-                            true,
-                            "通义千问 Qwen-VL / 视觉 API",
-                        );
-                    });
-                    if !self.use_vision_api {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label("识别语言：");
-                            for preset in [
-                                OcrLangPreset::ZhAndEn,
-                                OcrLangPreset::EnOnly,
-                                OcrLangPreset::ZhOnly,
-                            ] {
-                                ui.selectable_value(
-                                    &mut self.ocr_lang_preset,
-                                    preset,
-                                    preset.label(),
-                                );
-                            }
-                        });
-                        ui.checkbox(
-                            &mut self.ocr_enhance_image,
-                            "图像增强预处理（3×放大 / 深色反转 / 去色边锐化，大幅提升编号与小字准确率）",
-                        );
-                    } else {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label("千问预设：");
-                            for preset in VisionPreset::ALL {
-                                let selected = self.vision_config.model == preset.model()
-                                    && self.vision_config.endpoint == preset.endpoint();
-                                if ui.selectable_label(selected, preset.label()).clicked() {
-                                    self.vision_config.apply_preset(preset);
-                                }
-                            }
-                        });
-                        egui::Grid::new("vision_api_grid")
-                            .num_columns(2)
-                            .spacing([6.0, 4.0])
-                            .show(ui, |ui| {
-                                ui.label("接口 URL：");
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.vision_config.endpoint)
-                                        .desired_width(f32::INFINITY),
-                                );
-                                ui.end_row();
-                                ui.label("模型名称：");
-                                ui.add(
-                                    egui::TextEdit::singleline(&mut self.vision_config.model)
-                                        .desired_width(f32::INFINITY),
-                                );
-                                ui.end_row();
-                                ui.label("API Key：");
-                                ui.horizontal(|ui| {
-                                    ui.add(
-                                        egui::TextEdit::singleline(
-                                            &mut self.vision_config.api_key,
-                                        )
-                                        .password(!self.show_api_key)
-                                        .hint_text("支持 Ctrl+V 粘贴 DashScope sk-...（本地 Ollama 可留空）")
-                                        .desired_width(220.0),
-                                    );
-                                    if ui
-                                        .small_button(if self.show_api_key { "隐藏" } else { "显示" })
-                                        .clicked()
-                                    {
-                                        self.show_api_key = !self.show_api_key;
-                                    }
-                                    if ui.small_button("保存配置").clicked() {
-                                        self.save_config();
-                                    }
-                                });
-                                ui.end_row();
-                            });
-                    }
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button("文字识别").clicked() {
-                            self.trigger_ocr(OcrMode::Text);
-                        }
-                        if ui.button("表格识别").clicked() {
-                            self.trigger_ocr(OcrMode::Table);
-                        }
-                        if ui.button("公式识别").clicked() {
-                            self.trigger_ocr(OcrMode::Formula);
-                        }
-                    });
-
-                    ui.separator();
-
-                    // 二次校对编辑区（支持直接修改表格单元格 / LaTeX 公式 / 纯文本）
-                    let mut save_xlsx_table = None;
-                    match self.last_document.as_mut() {
-                        Some(RecognizedDocument::Table(table)) => {
-                            ui.horizontal(|ui| {
-                                ui.strong(format!("可编辑表格（{} 行 × {} 列）", table.rows, table.cols));
-                                if ui.small_button("+ 加行").clicked() {
-                                    table.add_row();
-                                }
-                                if ui.small_button("+ 加列").clicked() {
-                                    table.add_col();
-                                }
-                                if ui.small_button("保存 .xlsx").clicked() {
-                                    save_xlsx_table = Some(table.clone());
-                                }
-                            });
-                            egui::ScrollArea::both()
-                                .id_salt("table_proofread_scroll")
-                                .max_height(190.0)
-                                .show(ui, |ui| {
-                                    egui::Grid::new("table_proofread_grid")
-                                        .striped(true)
-                                        .spacing([4.0, 4.0])
-                                        .show(ui, |ui| {
-                                            for r in 0..table.rows {
-                                                for c in 0..table.cols {
-                                                    let cell_text = table.cell_text_mut(r, c);
-                                                    ui.add(
-                                                        egui::TextEdit::singleline(cell_text)
-                                                            .desired_width(110.0),
-                                                    );
-                                                }
-                                                ui.end_row();
-                                            }
-                                        });
-                                });
-                        }
-                        Some(RecognizedDocument::Formula(formula)) => {
-                            ui.horizontal(|ui| {
-                                ui.strong("公式 LaTeX 校对");
-                                if ui
-                                    .selectable_label(
-                                        formula.display_mode == FormulaDisplayMode::Block,
-                                        "块级 ($$)",
-                                    )
-                                    .clicked()
-                                {
-                                    formula.display_mode = FormulaDisplayMode::Block;
-                                    formula.mathml = None;
-                                }
-                                if ui
-                                    .selectable_label(
-                                        formula.display_mode == FormulaDisplayMode::Inline,
-                                        "行内 ($)",
-                                    )
-                                    .clicked()
-                                {
-                                    formula.display_mode = FormulaDisplayMode::Inline;
-                                    formula.mathml = None;
-                                }
-                            });
-                            let resp = ui.add(
-                                egui::TextEdit::multiline(&mut formula.latex)
-                                    .desired_rows(4)
-                                    .desired_width(f32::INFINITY)
-                                    .code_editor(),
-                            );
-                            if resp.changed() {
-                                formula.mathml = None;
-                                formula.typst = None;
-                            }
-                        }
-                        Some(RecognizedDocument::PlainText(text)) => {
-                            ui.strong("识别文本校对");
-                            egui::ScrollArea::vertical()
-                                .id_salt("text_proofread_scroll")
-                                .max_height(150.0)
-                                .show(ui, |ui| {
-                                    ui.add(
-                                        egui::TextEdit::multiline(text)
-                                            .desired_rows(6)
-                                            .desired_width(f32::INFINITY),
-                                    );
-                                });
-                        }
-                        Some(RecognizedDocument::Mixed(blocks)) => {
-                            ui.label(format!("混合文档：包含 {} 个识别块", blocks.len()));
-                        }
-                        None => {
-                            ui.label("尚无识别结果。请先点击上方「文字识别 / 表格识别 / 公式识别」，或在截屏浮动栏直接识别。");
-                        }
-                    }
-
-                    if let Some(table) = save_xlsx_table {
-                        let path = Self::default_save_path("Documents", "xlsx");
-                        self.worker.send(WorkerCommand::SaveXlsx { table, path });
-                    }
-
-                    ui.separator();
-                    ui.strong("多格式导出与剪贴板");
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button("Markdown").clicked() {
-                            self.trigger_export(ExportFormat::Markdown);
-                        }
-                        if ui.button("HTML").clicked() {
-                            self.trigger_export(ExportFormat::Html);
-                        }
-                        if ui.button("XLSX 预览").clicked() {
-                            self.trigger_export(ExportFormat::Xlsx);
-                        }
-                        if ui.button("LaTeX").clicked() {
-                            self.trigger_export(ExportFormat::Latex);
-                        }
-                        if ui.button("MathML (Word)").clicked() {
-                            self.trigger_export(ExportFormat::MathMl);
-                        }
-                        if ui.button("Typst").clicked() {
-                            self.trigger_export(ExportFormat::Typst);
-                        }
-                        let has_text = !self.last_export_preview.is_empty();
-                        if ui
-                            .add_enabled(has_text, egui::Button::new("复制导出结果"))
-                            .clicked()
-                        {
-                            if self.last_export_format == Some(ExportFormat::Html) {
-                                self.worker.send(WorkerCommand::CopyHtml {
-                                    html: self.last_export_preview.clone(),
-                                    alt_text: self.last_export_preview.clone(),
-                                });
-                            } else {
-                                self.worker
-                                    .send(WorkerCommand::CopyText(self.last_export_preview.clone()));
-                            }
-                        }
-                    });
-                    ui.separator();
-                    egui::ScrollArea::vertical()
-                        .id_salt("export_preview_scroll")
-                        .show(ui, |ui| {
-                            ui.monospace(&self.last_export_preview);
-                        });
-                });
-            });
-        });
 
         let pin_actions = self.pin_manager.show_all(&ctx);
         self.handle_pin_actions(pin_actions);

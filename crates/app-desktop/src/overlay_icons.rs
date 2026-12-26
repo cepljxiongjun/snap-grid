@@ -11,40 +11,40 @@ use egui::{
     Stroke, StrokeKind, Ui, Vec2,
 };
 
-/// Accent blue used for selection border, circular resize handles, and active tools.
-pub const SELECTION_BLUE: Color32 = Color32::from_rgb(37, 117, 252);
+/// Accent blue used for selection border, circular resize handles, and active tools (Apple #007AFF).
+pub const SELECTION_BLUE: Color32 = Color32::from_rgb(0, 122, 255);
 /// Floating card background (crisp white).
 pub const CARD_BG: Color32 = Color32::WHITE;
-/// Primary icon and label ink color.
-pub const INK_DEFAULT: Color32 = Color32::from_rgb(38, 44, 54);
+/// Primary icon and label ink color (Apple charcoal).
+pub const INK_DEFAULT: Color32 = Color32::from_rgb(29, 29, 31);
 /// Muted icon/grip/chevron ink color.
-pub const INK_MUTED: Color32 = Color32::from_rgb(132, 142, 156);
+pub const INK_MUTED: Color32 = Color32::from_rgb(134, 134, 139);
 /// Disabled icon/button ink color.
-pub const INK_DISABLED: Color32 = Color32::from_rgb(203, 213, 225);
+pub const INK_DISABLED: Color32 = Color32::from_rgb(199, 199, 204);
 /// Subtle pill background on pointer hover.
-pub const HOVER_BG: Color32 = Color32::from_rgb(241, 245, 249);
+pub const HOVER_BG: Color32 = Color32::from_rgb(242, 242, 247);
 /// Soft blue pill background for active tools/selections.
-pub const ACTIVE_BG: Color32 = Color32::from_rgb(235, 243, 255);
+pub const ACTIVE_BG: Color32 = Color32::from_rgb(232, 242, 255);
 /// Soft red background when hovering danger actions (cancel / clear).
-pub const DANGER_BG: Color32 = Color32::from_rgb(254, 242, 242);
-/// Red ink for danger actions.
-pub const DANGER_INK: Color32 = Color32::from_rgb(220, 38, 38);
-/// Vertical divider line color.
-pub const DIVIDER_COLOR: Color32 = Color32::from_rgb(226, 232, 240);
+pub const DANGER_BG: Color32 = Color32::from_rgb(255, 240, 240);
+/// Red ink for danger actions (Apple System Red).
+pub const DANGER_INK: Color32 = Color32::from_rgb(255, 59, 48);
+/// Vertical divider line color (Apple separator).
+pub const DIVIDER_COLOR: Color32 = Color32::from_rgb(229, 229, 234);
 
-/// Returns the shared light-card floating container frame with subtle drop shadow.
+/// Returns the shared light-card floating container frame with subtle macOS drop shadow.
 pub fn light_card_frame(margin: Margin) -> Frame {
-    let border = Color32::from_rgba_unmultiplied(15, 23, 42, 26);
+    let border = Color32::from_rgba_unmultiplied(0, 0, 0, 22);
     Frame::NONE
         .fill(CARD_BG)
         .stroke(Stroke::new(1.0, border))
-        .corner_radius(CornerRadius::same(8))
+        .corner_radius(CornerRadius::same(10))
         .inner_margin(margin)
         .shadow(Shadow {
-            offset: [0, 4],
-            blur: 16,
+            offset: [0, 6],
+            blur: 20,
             spread: 0,
-            color: Color32::from_rgba_unmultiplied(15, 23, 42, 48),
+            color: Color32::from_rgba_unmultiplied(0, 0, 0, 42),
         })
 }
 

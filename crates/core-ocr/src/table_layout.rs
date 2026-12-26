@@ -286,19 +286,65 @@ fn is_clean_ascii_code(s: &str) -> bool {
     alnum >= 1 && allowed == non_ws.len()
 }
 
-/// Clusters recognized words into rows and columns using X-interval overlap projection
-/// to build a [`TableDocument`] supporting left-, center-, and right-aligned columns.
-pub fn cluster_words_into_table(words: &[PositionedWord], title: Option<String>) -> TableDocument {
+/// Determines whether recognized positioned words genuinely exhibit a multi-row,
+/// multi-column tabular layout (as opposed to a prose paragraph, single line, code block,
+/// or sparse scattered UI labels).
+pub fn is_likely_table(words: &[PositionedWord]) -> bool {
     let row_phrases = group_words_into_row_phrases(words);
-    if row_phrases.is_empty() {
-        let mut doc = TableDocument::new(0, 0);
-        doc.title = title;
-        return doc;
+    if row_phrases.len() < 2 {
+        return false;
     }
 
-    // Discover column horizontal bands via X-interval overlap projection.
-    // Sorting all phrase intervals by left edge and merging overlapping intervals captures
-    // left-aligned, centered, and right-aligned columns without drifting.
+    let col_bands = discover_column_bands(&row_phrases);
+    let num_rows = row_phrases.len();
+    let num_cols = col_bands.len();
+    if num_cols < 2 {
+        return false;
+    }
+
+    let mut multi_col_rows = 0usize;
+    let mut populated_cells = 0usize;
+    let mut col_hit_counts = vec![0usize; num_cols];
+
+    for phrases in &row_phrases {
+        let mut row_cols = vec![false; num_cols];
+        for phrase in phrases {
+            let col_idx = nearest_column_band(phrase.center_x(), &col_bands);
+            row_cols[col_idx] = true;
+        }
+        let distinct_cols = row_cols.iter().filter(|&&hit| hit).count();
+        if distinct_cols >= 2 {
+            multi_col_rows += 1;
+        }
+        populated_cells += distinct_cols;
+        for (c, &hit) in row_cols.iter().enumerate() {
+            if hit {
+                col_hit_counts[c] += 1;
+            }
+        }
+    }
+
+    // Require at least 2 rows that span multiple columns and at least 2 columns
+    // populated across multiple rows (rejects single-column prose with 1 indented line).
+    let active_cols = col_hit_counts.iter().filter(|&&cnt| cnt >= 2).count();
+    let fill_ratio = populated_cells as f32 / (num_rows * num_cols).max(1) as f32;
+
+    multi_col_rows >= 2 && active_cols >= 2 && populated_cells >= 4 && fill_ratio >= 0.35
+}
+
+/// Clusters positioned words into a [`TableDocument`] only if they form a valid tabular layout.
+/// Returns `None` when the screenshot is plain prose, a single line, or non-tabular content.
+pub fn try_cluster_words_into_table(
+    words: &[PositionedWord],
+    title: Option<String>,
+) -> Option<TableDocument> {
+    if !is_likely_table(words) {
+        return None;
+    }
+    Some(cluster_words_into_table(words, title))
+}
+
+fn discover_column_bands(row_phrases: &[Vec<PositionedWord>]) -> Vec<(f32, f32)> {
     let mut intervals: Vec<(f32, f32)> = row_phrases
         .iter()
         .flat_map(|row| row.iter().map(|p| (p.x, p.right())))
@@ -315,7 +361,33 @@ pub fn cluster_words_into_table(words: &[PositionedWord], title: Option<String>)
             col_bands.push((start, end));
         }
     }
+    col_bands
+}
 
+fn nearest_column_band(cx: f32, col_bands: &[(f32, f32)]) -> usize {
+    col_bands
+        .iter()
+        .enumerate()
+        .min_by(|(_, (a0, a1)), (_, (b0, b1))| {
+            let da = distance_to_interval(cx, *a0, *a1);
+            let db = distance_to_interval(cx, *b0, *b1);
+            da.total_cmp(&db)
+        })
+        .map(|(i, _)| i)
+        .unwrap_or(0)
+}
+
+/// Clusters recognized words into rows and columns using X-interval overlap projection
+/// to build a [`TableDocument`] supporting left-, center-, and right-aligned columns.
+pub fn cluster_words_into_table(words: &[PositionedWord], title: Option<String>) -> TableDocument {
+    let row_phrases = group_words_into_row_phrases(words);
+    if row_phrases.is_empty() {
+        let mut doc = TableDocument::new(0, 0);
+        doc.title = title;
+        return doc;
+    }
+
+    let col_bands = discover_column_bands(&row_phrases);
     let num_rows = row_phrases.len() as u32;
     let num_cols = col_bands.len().max(1) as u32;
     let mut doc = TableDocument::new(num_rows, num_cols);
@@ -324,17 +396,7 @@ pub fn cluster_words_into_table(words: &[PositionedWord], title: Option<String>)
     for (r_idx, phrases) in row_phrases.into_iter().enumerate() {
         let mut row_slots: Vec<Option<TableCell>> = vec![None; num_cols as usize];
         for phrase in phrases {
-            let cx = phrase.center_x();
-            let col_idx = col_bands
-                .iter()
-                .enumerate()
-                .min_by(|(_, (a0, a1)), (_, (b0, b1))| {
-                    let da = distance_to_interval(cx, *a0, *a1);
-                    let db = distance_to_interval(cx, *b0, *b1);
-                    da.total_cmp(&db)
-                })
-                .map(|(i, _)| i)
-                .unwrap_or(0);
+            let col_idx = nearest_column_band(phrase.center_x(), &col_bands);
 
             if let Some(existing) = &mut row_slots[col_idx] {
                 if should_insert_space(&existing.text, &phrase.text) {
@@ -409,12 +471,42 @@ mod tests {
             PositionedWord { text: "15.50".into(), x: 232.0, y: 40.0, width: 40.0, height: 16.0 },
         ];
 
-        let table = cluster_words_into_table(&words, Some("清单".into()));
+        assert!(is_likely_table(&words));
+        let table = try_cluster_words_into_table(&words, Some("清单".into()))
+            .expect("valid multi-row multi-col table");
         assert_eq!((table.rows, table.cols), (2, 3));
         assert_eq!(table.cell_at(0, 0).map(|c| c.text.as_str()), Some("项目"));
         assert!(table.cell_at(0, 0).unwrap().is_header);
         assert_eq!(table.cell_at(1, 1).map(|c| c.text.as_str()), Some("3"));
         assert_eq!(table.cell_at(1, 2).map(|c| c.text.as_str()), Some("15.50"));
+    }
+
+    #[test]
+    fn rejects_non_table_prose_and_single_line() {
+        let prose = vec![
+            PositionedWord {
+                text: "这是一段普通的中文说明文字，没有表格列对齐结构。".into(),
+                x: 10.0,
+                y: 10.0,
+                width: 320.0,
+                height: 16.0,
+            },
+            PositionedWord {
+                text: "第二行同样是连续段落文本，不应该被强制识别成表格。".into(),
+                x: 10.0,
+                y: 36.0,
+                width: 330.0,
+                height: 16.0,
+            },
+        ];
+        assert!(!is_likely_table(&prose));
+        assert!(try_cluster_words_into_table(&prose, None).is_none());
+
+        let single_line = vec![
+            PositionedWord { text: "SOMX000938".into(), x: 10.0, y: 10.0, width: 90.0, height: 16.0 },
+            PositionedWord { text: "状态正常".into(), x: 160.0, y: 10.0, width: 64.0, height: 16.0 },
+        ];
+        assert!(!is_likely_table(&single_line));
     }
 
     #[test]

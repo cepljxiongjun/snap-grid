@@ -23,9 +23,11 @@ pub enum TrayAction {
 
 /// Platform-agnostic system tray controller.
 pub trait TrayHost: Send {
+    #[allow(dead_code)]
     fn backend_name(&self) -> &'static str;
     fn is_active(&self) -> bool;
     fn receiver(&self) -> &Receiver<TrayAction>;
+    #[allow(dead_code)]
     fn trigger_for_test(&self, action: TrayAction);
 }
 
@@ -66,6 +68,7 @@ pub fn create_platform_tray(
 
 /// Fallback system tray host wired over `crossbeam-channel`.
 pub struct PlaceholderTrayHost {
+    #[allow(dead_code)]
     tx: Sender<TrayAction>,
     rx: Receiver<TrayAction>,
     active: bool,
@@ -138,7 +141,8 @@ mod win32_tray {
     const CMD_QUIT: usize = 1003;
 
     struct CallbackState {
-        tx: Sender<TrayAction>,
+        #[allow(dead_code)]
+    tx: Sender<TrayAction>,
         egui_ctx: egui::Context,
         capture_trigger: CaptureTrigger,
     }
@@ -146,7 +150,8 @@ mod win32_tray {
     static CALLBACK_STATE: OnceLock<CallbackState> = OnceLock::new();
 
     pub struct Win32TrayHost {
-        tx: Sender<TrayAction>,
+        #[allow(dead_code)]
+    tx: Sender<TrayAction>,
         rx: Receiver<TrayAction>,
         hwnd: Arc<AtomicIsize>,
         active: Arc<AtomicBool>,
@@ -423,7 +428,8 @@ mod linux_sni_tray {
     use crate::worker::CaptureTrigger;
 
     struct SnapGridStatusNotifier {
-        tx: Sender<TrayAction>,
+        #[allow(dead_code)]
+    tx: Sender<TrayAction>,
         egui_ctx: egui::Context,
         capture_trigger: CaptureTrigger,
     }
@@ -471,7 +477,8 @@ mod linux_sni_tray {
     }
 
     pub struct LinuxSniTrayHost {
-        tx: Sender<TrayAction>,
+        #[allow(dead_code)]
+    tx: Sender<TrayAction>,
         rx: Receiver<TrayAction>,
         active: Arc<AtomicBool>,
     }

@@ -110,12 +110,14 @@ pub fn default_bindings() -> Vec<HotkeyBinding> {
 
 /// Platform-agnostic global shortcut manager.
 pub trait HotkeyManager: Send {
+    #[allow(dead_code)]
     fn backend_name(&self) -> &'static str;
     fn is_native_active(&self) -> bool;
     fn bindings(&self) -> &[HotkeyBinding];
     #[allow(dead_code)]
     fn register(&mut self, binding: HotkeyBinding);
     fn receiver(&self) -> &Receiver<HotkeyAction>;
+    #[allow(dead_code)]
     fn simulate(&self, action: HotkeyAction);
 }
 
@@ -167,6 +169,7 @@ pub fn create_platform_hotkeys(
 /// Fallback global hotkey manager delivering simulated events via `crossbeam-channel`.
 pub struct PlaceholderHotkeyManager {
     bindings: Vec<HotkeyBinding>,
+    #[allow(dead_code)]
     tx: Sender<HotkeyAction>,
     rx: Receiver<HotkeyAction>,
 }
@@ -232,7 +235,8 @@ mod win32_hotkey {
 
     pub struct Win32HotkeyManager {
         bindings: Vec<HotkeyBinding>,
-        tx: Sender<HotkeyAction>,
+        #[allow(dead_code)]
+    tx: Sender<HotkeyAction>,
         rx: Receiver<HotkeyAction>,
         thread_id: Arc<AtomicU32>,
         active: Arc<AtomicBool>,
@@ -408,7 +412,8 @@ mod linux_x11_hotkey {
 
     pub struct LinuxX11HotkeyManager {
         bindings: Vec<HotkeyBinding>,
-        tx: Sender<HotkeyAction>,
+        #[allow(dead_code)]
+    tx: Sender<HotkeyAction>,
         rx: Receiver<HotkeyAction>,
         active: Arc<AtomicBool>,
     }

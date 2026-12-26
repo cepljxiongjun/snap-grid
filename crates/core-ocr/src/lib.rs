@@ -20,7 +20,8 @@ use thiserror::Error;
 
 pub use preprocess::{PreprocessedOcrImage, preprocess_for_ocr};
 pub use table_layout::{
-    PositionedWord, cluster_words_into_table, merge_bilingual_words, words_to_plain_text,
+    PositionedWord, cluster_words_into_table, is_likely_table, merge_bilingual_words,
+    try_cluster_words_into_table, words_to_plain_text,
 };
 pub use vision_http::{
     DASHSCOPE_COMPATIBLE_ENDPOINT, OpenAiVisionOcrEngine, VisionApiConfig, VisionPreset,
@@ -79,6 +80,9 @@ pub enum OcrError {
 
     #[error("OCR recognition failed: {0}")]
     RecognitionFailed(String),
+
+    #[error("未检测到有效表格结构：{0}")]
+    NotATable(String),
 
     #[error("unexpected recognition output kind: expected {expected}")]
     UnexpectedOutput { expected: &'static str },
@@ -225,8 +229,8 @@ pub mod windows_ocr {
 
     use crate::{
         OcrCapabilities, OcrEngine, OcrError, OcrMode, OcrOptions, PositionedWord,
-        PreprocessedOcrImage, cluster_words_into_table, merge_bilingual_words, preprocess_for_ocr,
-        words_to_plain_text,
+        PreprocessedOcrImage, merge_bilingual_words, preprocess_for_ocr,
+        try_cluster_words_into_table, words_to_plain_text,
     };
 
     /// Native Windows 10/11 offline OCR engine enhanced with screen preprocessing
@@ -437,14 +441,18 @@ pub mod windows_ocr {
             match options.mode {
                 OcrMode::Table => {
                     if fused_words.is_empty() {
-                        return Err(OcrError::RecognitionFailed(
-                            "未在选区内识别到文字内容，请框选清晰的表格文字区域后重试".to_owned(),
+                        return Err(OcrError::NotATable(
+                            "未在选区内识别到文字，已跳过表格识别".to_owned(),
                         ));
                     }
-                    let table = cluster_words_into_table(
+                    let Some(table) = try_cluster_words_into_table(
                         &fused_words,
                         Some(format!("表格 {}x{}", image.width, image.height)),
-                    );
+                    ) else {
+                        return Err(OcrError::NotATable(
+                            "当前截图未检测到多行多列的表格结构，已跳过表格识别".to_owned(),
+                        ));
+                    };
                     Ok(RecognizedDocument::Table(table))
                 }
                 OcrMode::Formula => {

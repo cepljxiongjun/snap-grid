@@ -278,7 +278,11 @@ fn draw_item(pixmap: &mut Pixmap, kind: &AnnotationKind, font: Option<&FontVec>)
     }
 }
 
-/// Applies block-averaging pixelation (mosaic) directly onto `pixmap` within `bounds`.
+/// Applies strong opaque pixelation (mosaic) directly onto `pixmap` within `bounds`.
+///
+/// For privacy-sized blocks (`block_size >= 6`), applies coarse block averaging followed by
+/// 3×3 block-neighborhood diffusion and subtle deterministic block tone mixing so high-contrast
+/// characters (black text on white background) cannot be reconstructed from block silhouettes.
 fn apply_mosaic(pixmap: &mut Pixmap, bounds: RectI32, block_size: u32) {
     let img_w = pixmap.width() as i32;
     let img_h = pixmap.height() as i32;
@@ -298,11 +302,15 @@ fn apply_mosaic(pixmap: &mut Pixmap, bounds: RectI32, block_size: u32) {
     let stride = pixmap.width() as usize * 4;
     let data = pixmap.data_mut();
 
-    let mut by = y0;
-    while by < y1 {
+    let cols = ((x1 - x0) + step - 1) / step;
+    let rows = ((y1 - y0) + step - 1) / step;
+    let mut grid = vec![[0u8; 4]; (rows * cols) as usize];
+
+    for gy in 0..rows {
+        let by = y0 + gy * step;
         let cell_y1 = (by + step).min(y1);
-        let mut bx = x0;
-        while bx < x1 {
+        for gx in 0..cols {
+            let bx = x0 + gx * step;
             let cell_x1 = (bx + step).min(x1);
             let mut sum_r = 0u64;
             let mut sum_g = 0u64;
@@ -323,24 +331,78 @@ fn apply_mosaic(pixmap: &mut Pixmap, bounds: RectI32, block_size: u32) {
             }
 
             if count > 0 {
-                let avg = [
+                grid[(gy * cols + gx) as usize] = [
                     (sum_r / count) as u8,
                     (sum_g / count) as u8,
                     (sum_b / count) as u8,
                     (sum_a / count) as u8,
                 ];
-                for py in by..cell_y1 {
-                    let row_off = (py as usize) * stride;
-                    for px in bx..cell_x1 {
-                        let off = row_off + (px as usize) * 4;
-                        data[off..off + 4].copy_from_slice(&avg);
+            }
+        }
+    }
+
+    // For real privacy redaction (step >= 6), diffuse each block with its 3×3 block neighborhood
+    // and add deterministic micro-dither so stroke edges of underlying letters are completely erased.
+    let final_grid = if step >= 6 {
+        let mut diffused = vec![[0u8; 4]; grid.len()];
+        for gy in 0..rows {
+            for gx in 0..cols {
+                let mut acc_r = 0u32;
+                let mut acc_g = 0u32;
+                let mut acc_b = 0u32;
+                let mut w_sum = 0u32;
+
+                for dy in -1..=1 {
+                    let ny = (gy + dy).clamp(0, rows - 1);
+                    for dx in -1..=1 {
+                        let nx = (gx + dx).clamp(0, cols - 1);
+                        let w = if dx == 0 && dy == 0 {
+                            2u32
+                        } else if dx == 0 || dy == 0 {
+                            2u32
+                        } else {
+                            1u32
+                        };
+                        let c = grid[(ny * cols + nx) as usize];
+                        acc_r += c[0] as u32 * w;
+                        acc_g += c[1] as u32 * w;
+                        acc_b += c[2] as u32 * w;
+                        w_sum += w;
                     }
                 }
-            }
 
-            bx = cell_x1;
+                // Deterministic tile hash breaks up residual letter-baseline alignment.
+                let hash = ((gx as u32).wrapping_mul(374_761_393)
+                    ^ (gy as u32).wrapping_mul(668_265_263))
+                    .wrapping_mul(1_274_126_177);
+                let jitter = ((hash >> 24) as i32 % 17) - 8;
+
+                let r = ((acc_r / w_sum) as i32 + jitter).clamp(0, 255) as u8;
+                let g = ((acc_g / w_sum) as i32 + jitter).clamp(0, 255) as u8;
+                let b = ((acc_b / w_sum) as i32 + jitter).clamp(0, 255) as u8;
+                diffused[(gy * cols + gx) as usize] = [r, g, b, 255];
+            }
         }
-        by = cell_y1;
+        diffused
+    } else {
+        grid
+    };
+
+    for gy in 0..rows {
+        let by = y0 + gy * step;
+        let cell_y1 = (by + step).min(y1);
+        for gx in 0..cols {
+            let bx = x0 + gx * step;
+            let cell_x1 = (bx + step).min(x1);
+            let tile = final_grid[(gy * cols + gx) as usize];
+            for py in by..cell_y1 {
+                let row_off = (py as usize) * stride;
+                for px in bx..cell_x1 {
+                    let off = row_off + (px as usize) * 4;
+                    data[off..off + 4].copy_from_slice(&tile);
+                }
+            }
+        }
     }
 }
 
@@ -609,6 +671,41 @@ mod tests {
         assert!(
             bright_near_center > 5,
             "expected contrasting label pixels near center, got {bright_near_center}"
+        );
+    }
+
+    #[test]
+    fn mosaic_strong_privacy_obscures_high_contrast_text_stripes() {
+        // 80x40 white canvas with crisp black letter-like vertical bars in the middle.
+        let mut rgba = vec![255u8; 80 * 40 * 4];
+        for y in 8..32 {
+            for x in [12, 13, 20, 21, 34, 35, 48, 49, 60, 61] {
+                let off = (y * 80 + x) * 4;
+                rgba[off..off + 4].copy_from_slice(&[10, 10, 10, 255]);
+            }
+        }
+        let region = ImageRegion::from_rgba(80, 40, rgba, None, 1.0).expect("valid region");
+        let items = vec![AnnotationItem::new(
+            1,
+            AnnotationKind::Mosaic {
+                bounds: RectI32::new(4, 4, 72, 32),
+                block_size: 22,
+            },
+        )];
+
+        let out = rasterize_annotations(&region, &items).expect("strong privacy mosaic");
+        // Verify every pixel inside the mosaic is 100% opaque and no crisp dark letter stroke remains.
+        let mut min_luma = 255u8;
+        for y in 4..36 {
+            for x in 4..76 {
+                let p = out.sample_rgba(x, y).expect("pixel");
+                assert_eq!(p.a, 255);
+                min_luma = min_luma.min(p.r);
+            }
+        }
+        assert!(
+            min_luma > 120,
+            "expected dark text strokes to be thoroughly diffused, got min_luma={min_luma}"
         );
     }
 }

@@ -171,7 +171,7 @@ impl MonitorOverlay {
             active_color: ColorRgba::RED,
             stroke_width: 3.0,
             font_size: 20.0,
-            mosaic_block_size: 12,
+            mosaic_block_size: 22,
             step_radius: 13.0,
             annotations: AnnotationStack::new(),
             selected_annotation: None,
@@ -685,7 +685,7 @@ impl OverlaySession {
                             {
                                 preview_kind.translate(dx, dy);
                             }
-                            paint_annotation_preview(&clipped, &preview_kind);
+                            paint_annotation_preview(&clipped, &preview_kind, &overlay.image, full_rect);
                             if overlay.selected_annotation == Some(item.id) {
                                 let (x0, y0, x1, y1) = preview_kind.bounding_box();
                                 let bbox = Rect::from_min_max(
@@ -705,7 +705,7 @@ impl OverlaySession {
                         match &overlay.drag_mode {
                             DragMode::DrawingShape { anchor, current } => {
                                 if let Some(kind) = overlay.build_shape_kind(*anchor, *current) {
-                                    paint_annotation_preview(&clipped, &kind);
+                                    paint_annotation_preview(&clipped, &kind, &overlay.image, full_rect);
                                 }
                             }
                             DragMode::DrawingFreehand { points } => {
@@ -713,7 +713,7 @@ impl OverlaySession {
                                     points: points.clone(),
                                     stroke: overlay.current_stroke(),
                                 };
-                                paint_annotation_preview(&clipped, &preview);
+                                paint_annotation_preview(&clipped, &preview, &overlay.image, full_rect);
                             }
                             _ => {}
                         }
@@ -732,19 +732,35 @@ impl OverlaySession {
                         paint_size_badge(painter, sel, full_rect, phys);
                     } else {
                         painter.rect_filled(full_rect, CornerRadius::ZERO, scrim);
-                        painter.text(
-                            full_rect.center(),
-                            Align2::CENTER_CENTER,
-                            format!(
-                                "{} ({}×{}, {:.0}% 缩放) — 拖拽鼠标框选区域 • Esc 取消",
-                                overlay.monitor.name,
-                                overlay.image.width,
-                                overlay.image.height,
-                                overlay.monitor.safe_scale_factor() * 100.0
-                            ),
-                            FontId::proportional(15.0),
-                            Color32::from_rgba_unmultiplied(248, 250, 252, 220),
+                        let hint_text = format!(
+                            "拖拽框选区域 · 双击直接复制 · Esc 退出  ({}×{}, {:.0}%)",
+                            overlay.image.width,
+                            overlay.image.height,
+                            overlay.monitor.safe_scale_factor() * 100.0
                         );
+                        let galley = painter.layout_no_wrap(
+                            hint_text,
+                            FontId::proportional(13.5),
+                            Color32::from_rgb(245, 245, 247),
+                        );
+                        let pad = Vec2::new(18.0, 9.0);
+                        let pill_size = galley.size() + pad * 2.0;
+                        let pill_rect = Rect::from_center_size(
+                            Pos2::new(full_rect.center().x, full_rect.min.y + 42.0),
+                            pill_size,
+                        );
+                        painter.rect_filled(
+                            pill_rect,
+                            CornerRadius::same(18),
+                            Color32::from_rgba_unmultiplied(28, 28, 30, 225),
+                        );
+                        painter.rect_stroke(
+                            pill_rect,
+                            CornerRadius::same(18),
+                            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 36)),
+                            StrokeKind::Inside,
+                        );
+                        painter.galley(pill_rect.min + pad, galley, Color32::WHITE);
                     }
 
                     // Inline floating text input editor when placing a Text annotation.
@@ -1071,7 +1087,12 @@ fn to_egui_color(c: ColorRgba) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r, c.g, c.b, c.a)
 }
 
-fn paint_annotation_preview(painter: &egui::Painter, kind: &AnnotationKind) {
+fn paint_annotation_preview(
+    painter: &egui::Painter,
+    kind: &AnnotationKind,
+    image: &ImageRegion,
+    full_rect: Rect,
+) {
     match kind {
         AnnotationKind::Rectangle { bounds, stroke } => {
             let rect = Rect::from_min_size(
@@ -1141,35 +1162,105 @@ fn paint_annotation_preview(painter: &egui::Painter, kind: &AnnotationKind) {
                 Pos2::new(bounds.x as f32, bounds.y as f32),
                 Vec2::new(bounds.width as f32, bounds.height as f32),
             );
-            let step = (*block_size as f32).max(8.0);
-            let mut y = rect.min.y;
-            let mut row = 0usize;
-            while y < rect.max.y {
-                let mut x = rect.min.x;
-                let mut col = 0usize;
-                while x < rect.max.x {
-                    let cell = Rect::from_min_max(
-                        Pos2::new(x, y),
-                        Pos2::new((x + step).min(rect.max.x), (y + step).min(rect.max.y)),
-                    );
-                    let shade = if (row + col) % 2 == 0 {
-                        Color32::from_rgba_unmultiplied(15, 23, 42, 165)
-                    } else {
-                        Color32::from_rgba_unmultiplied(148, 163, 184, 150)
-                    };
-                    painter.rect_filled(cell, CornerRadius::ZERO, shade);
-                    x += step;
-                    col += 1;
+            let step = (*block_size as f32).max(10.0);
+            let cols = ((rect.width() / step).ceil() as usize).max(1);
+            let rows = ((rect.height() / step).ceil() as usize).max(1);
+
+            let vw = full_rect.width().max(1.0);
+            let vh = full_rect.height().max(1.0);
+            let scale_x = image.width as f32 / vw;
+            let scale_y = image.height as f32 / vh;
+
+            // Sample 5 points inside each tile from the frozen screenshot (fast & accurate),
+            // then run 3×3 neighborhood diffusion + deterministic tone mix so preview matches
+            // the 100% opaque privacy export with zero letters bleeding through.
+            let mut raw_grid = vec![[128u8; 3]; rows * cols];
+            for gy in 0..rows {
+                let cy0 = rect.min.y + gy as f32 * step;
+                let cy1 = (cy0 + step).min(rect.max.y);
+                for gx in 0..cols {
+                    let cx0 = rect.min.x + gx as f32 * step;
+                    let cx1 = (cx0 + step).min(rect.max.x);
+                    let mut sr = 0u32;
+                    let mut sg = 0u32;
+                    let mut sb = 0u32;
+                    let mut cnt = 0u32;
+
+                    for &(fx, fy) in &[
+                        (0.25f32, 0.25f32),
+                        (0.75, 0.25),
+                        (0.5, 0.5),
+                        (0.25, 0.75),
+                        (0.75, 0.75),
+                    ] {
+                        let lx = cx0 + (cx1 - cx0) * fx;
+                        let ly = cy0 + (cy1 - cy0) * fy;
+                        let px = ((lx - full_rect.min.x) * scale_x)
+                            .round()
+                            .clamp(0.0, image.width.saturating_sub(1) as f32)
+                            as u32;
+                        let py = ((ly - full_rect.min.y) * scale_y)
+                            .round()
+                            .clamp(0.0, image.height.saturating_sub(1) as f32)
+                            as u32;
+                        if let Some(c) = image.sample_rgba(px, py) {
+                            sr += c.r as u32;
+                            sg += c.g as u32;
+                            sb += c.b as u32;
+                            cnt += 1;
+                        }
+                    }
+                    if cnt > 0 {
+                        raw_grid[gy * cols + gx] = [
+                            (sr / cnt) as u8,
+                            (sg / cnt) as u8,
+                            (sb / cnt) as u8,
+                        ];
+                    }
                 }
-                y += step;
-                row += 1;
             }
-            painter.rect_stroke(
-                rect,
-                CornerRadius::ZERO,
-                Stroke::new(1.0, Color32::from_rgba_unmultiplied(248, 250, 252, 180)),
-                StrokeKind::Inside,
-            );
+
+            for gy in 0..rows {
+                let y = rect.min.y + gy as f32 * step;
+                let y1 = (y + step).min(rect.max.y);
+                for gx in 0..cols {
+                    let x = rect.min.x + gx as f32 * step;
+                    let x1 = (x + step).min(rect.max.x);
+
+                    let mut acc_r = 0u32;
+                    let mut acc_g = 0u32;
+                    let mut acc_b = 0u32;
+                    let mut w_sum = 0u32;
+                    for dy in -1i32..=1 {
+                        let ny = (gy as i32 + dy).clamp(0, rows as i32 - 1) as usize;
+                        for dx in -1i32..=1 {
+                            let nx = (gx as i32 + dx).clamp(0, cols as i32 - 1) as usize;
+                            let w = if dx == 0 && dy == 0 {
+                                2u32
+                            } else if dx == 0 || dy == 0 {
+                                2u32
+                            } else {
+                                1u32
+                            };
+                            let c = raw_grid[ny * cols + nx];
+                            acc_r += c[0] as u32 * w;
+                            acc_g += c[1] as u32 * w;
+                            acc_b += c[2] as u32 * w;
+                            w_sum += w;
+                        }
+                    }
+                    let hash = ((gx as u32).wrapping_mul(374_761_393)
+                        ^ (gy as u32).wrapping_mul(668_265_263))
+                        .wrapping_mul(1_274_126_177);
+                    let jitter = ((hash >> 24) as i32 % 17) - 8;
+                    let r = ((acc_r / w_sum) as i32 + jitter).clamp(0, 255) as u8;
+                    let g = ((acc_g / w_sum) as i32 + jitter).clamp(0, 255) as u8;
+                    let b = ((acc_b / w_sum) as i32 + jitter).clamp(0, 255) as u8;
+
+                    let cell = Rect::from_min_max(Pos2::new(x, y), Pos2::new(x1, y1));
+                    painter.rect_filled(cell, CornerRadius::ZERO, Color32::from_rgb(r, g, b));
+                }
+            }
         }
         AnnotationKind::Text {
             origin,
@@ -2033,11 +2124,11 @@ fn show_style_subbar(ui: &mut egui::Ui, overlay: &mut MonitorOverlay, pos: Pos2)
                             }
                         }
                         OverlayTool::Mosaic => {
-                            ui.label(egui::RichText::new("马赛克").size(12.0));
+                            ui.label(egui::RichText::new("强隐私马赛克").size(12.0));
                             for (block, dot_r, tip) in [
-                                (8u32, 2.5, "细颗粒"),
-                                (12u32, 4.0, "中颗粒"),
-                                (20u32, 5.5, "粗颗粒"),
+                                (14u32, 2.5, "细颗粒 (14px)"),
+                                (22u32, 4.0, "中颗粒 (22px · 推荐)"),
+                                (34u32, 5.5, "粗颗粒 (34px · 强隐私)"),
                             ] {
                                 let active = overlay.mosaic_block_size == block;
                                 if size_dot_button(ui, dot_r, active, tip).clicked() {

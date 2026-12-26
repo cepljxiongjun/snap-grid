@@ -151,6 +151,12 @@ impl OcrEngine for OpenAiVisionOcrEngine {
             ));
         }
 
+        if options.mode == OcrMode::Table && !image_has_meaningful_content(image) {
+            return Err(OcrError::NotATable(
+                "当前选区为空白、纯色或尺寸过小，已自动跳过表格识别".to_owned(),
+            ));
+        }
+
         let png_bytes = image
             .encode_png()
             .map_err(|e| OcrError::RecognitionFailed(format!("PNG 编码失败: {e}")))?;
@@ -158,7 +164,7 @@ impl OcrEngine for OpenAiVisionOcrEngine {
 
         let prompt = match options.mode {
             OcrMode::Table => {
-                "请精确识别图片中的表格内容，逐字符忠实转录（特别注意区分英文字母 X 与 *、数字 0 与 O、序列号编号如 SOMX000938 与中文），只输出标准 GitHub Markdown 表格（| 列1 | 列2 |），不要输出任何额外解释或代码块标记。"
+                "请先判断图片中是否包含真正的表格（包括有框线表格，或明显按多行多列对齐的无框线数据表格）。如果图片不是表格（例如纯段落文字、代码片段、聊天记录、单行编号、普通界面或风景图），请不要强行构造表格，直接仅输出：NOT_A_TABLE。如果确实包含表格，请逐字符精确识别（特别注意区分英文字母 X 与 *、数字 0 与 O、序列号编号如 SOMX000938 与中文），只输出标准 GitHub Markdown 表格（| 列1 | 列2 |），不要输出任何额外解释或代码块标记。"
             }
             OcrMode::Formula => {
                 "请精确识别图片中的数学公式，只输出纯 LaTeX 代码（不要包含 $$ 或 ```latex 包裹，不要输出解释）。"
@@ -246,17 +252,7 @@ impl OcrEngine for OpenAiVisionOcrEngine {
         let content = strip_markdown_fences(&raw_content);
 
         match options.mode {
-            OcrMode::Table => {
-                let table = parse_markdown_table(
-                    &content,
-                    Some(format!("千问识别表格 {}x{}", image.width, image.height)),
-                );
-                if table.rows == 0 {
-                    Ok(RecognizedDocument::PlainText(content))
-                } else {
-                    Ok(RecognizedDocument::Table(table))
-                }
-            }
+            OcrMode::Table => parse_vision_table_response(&content, image.width, image.height),
             OcrMode::Formula => {
                 let cleaned = content.trim().trim_matches('$').trim().to_owned();
                 Ok(RecognizedDocument::Formula(FormulaDocument::from_latex(
@@ -267,6 +263,62 @@ impl OcrEngine for OpenAiVisionOcrEngine {
             OcrMode::Text | OcrMode::Auto => Ok(RecognizedDocument::PlainText(content)),
         }
     }
+}
+
+/// Fast local pre-check that rejects tiny or uniform solid-color captures before calling Vision APIs.
+pub(crate) fn image_has_meaningful_content(image: &ImageRegion) -> bool {
+    if image.width < 24 || image.height < 24 || image.rgba.len() < 4 {
+        return false;
+    }
+    let step_x = (image.width / 32).max(1);
+    let step_y = (image.height / 32).max(1);
+    let first = &image.rgba[..3];
+    let mut diff_samples = 0usize;
+
+    let mut y = 0;
+    while y < image.height {
+        let mut x = 0;
+        while x < image.width {
+            let off = ((y * image.width + x) * 4) as usize;
+            if off + 2 < image.rgba.len() {
+                let dr = (image.rgba[off] as i16 - first[0] as i16).abs();
+                let dg = (image.rgba[off + 1] as i16 - first[1] as i16).abs();
+                let db = (image.rgba[off + 2] as i16 - first[2] as i16).abs();
+                if dr + dg + db > 36 {
+                    diff_samples += 1;
+                    if diff_samples >= 12 {
+                        return true;
+                    }
+                }
+            }
+            x += step_x;
+        }
+        y += step_y;
+    }
+    false
+}
+
+/// Parses a Vision LLM table response, returning [`OcrError::NotATable`] whenever the model
+/// reports `NOT_A_TABLE` or fails to produce a genuine multi-row, multi-column Markdown table.
+pub(crate) fn parse_vision_table_response(
+    content: &str,
+    width: u32,
+    height: u32,
+) -> Result<RecognizedDocument, OcrError> {
+    let trimmed = content.trim();
+    if trimmed.is_empty() || trimmed.to_ascii_uppercase().contains("NOT_A_TABLE") {
+        return Err(OcrError::NotATable(
+            "当前截图未检测到有效表格结构，已跳过表格识别".to_owned(),
+        ));
+    }
+
+    let table = parse_markdown_table(trimmed, Some(format!("千问识别表格 {width}x{height}")));
+    if table.rows < 2 || table.cols < 2 {
+        return Err(OcrError::NotATable(
+            "当前截图未包含多行多列表格结构，已跳过表格识别".to_owned(),
+        ));
+    }
+    Ok(RecognizedDocument::Table(table))
 }
 
 /// Extracts assistant text from either string `content` or multimodal array `[{"type":"text","text":"..."}]`.
@@ -695,5 +747,28 @@ mod tests {
             table.cell_at(1, 0).map(|c| c.text.as_str()),
             Some("SOMX000938")
         );
+    }
+
+    #[test]
+    fn skips_non_table_responses_and_blank_images() {
+        let blank = ImageRegion::from_rgba(64, 64, vec![255; 64 * 64 * 4], None, 1.0)
+            .expect("valid blank region");
+        assert!(!image_has_meaningful_content(&blank));
+
+        let err = parse_vision_table_response("NOT_A_TABLE", 400, 200)
+            .expect_err("NOT_A_TABLE should be skipped");
+        assert!(matches!(err, OcrError::NotATable(_)));
+
+        let prose_err = parse_vision_table_response("这是一段普通文字，没有表格。", 400, 200)
+            .expect_err("plain prose should be skipped");
+        assert!(matches!(prose_err, OcrError::NotATable(_)));
+
+        let valid = parse_vision_table_response(
+            "| 编号 | 名称 |\n| --- | --- |\n| SOMX000938 | 伺服电机 |",
+            400,
+            200,
+        )
+        .expect("valid markdown table should parse");
+        assert!(matches!(valid, RecognizedDocument::Table(t) if t.rows == 2 && t.cols == 2));
     }
 }

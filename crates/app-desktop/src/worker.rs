@@ -118,6 +118,10 @@ pub enum WorkerEvent {
         engine_name: &'static str,
         document: RecognizedDocument,
     },
+    OcrTableSkipped {
+        engine_name: &'static str,
+        reason: String,
+    },
     ExportCompleted {
         format: ExportFormat,
         payload: ExportPayload,
@@ -269,6 +273,12 @@ impl BackgroundWorker {
                                         engine_name: engine.display_name(),
                                         document,
                                     },
+                                    Err(core_ocr::OcrError::NotATable(reason)) => {
+                                        WorkerEvent::OcrTableSkipped {
+                                            engine_name: engine.display_name(),
+                                            reason,
+                                        }
+                                    }
                                     Err(err) => WorkerEvent::Error(err.to_string()),
                                 }
                             } else {
@@ -277,6 +287,12 @@ impl BackgroundWorker {
                                         engine_name: ocr_engine.display_name(),
                                         document,
                                     },
+                                    Err(core_ocr::OcrError::NotATable(reason)) => {
+                                        WorkerEvent::OcrTableSkipped {
+                                            engine_name: ocr_engine.display_name(),
+                                            reason,
+                                        }
+                                    }
                                     Err(err) => WorkerEvent::Error(err.to_string()),
                                 }
                             }
