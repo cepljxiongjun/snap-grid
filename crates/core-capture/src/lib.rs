@@ -106,7 +106,13 @@ pub trait ScreenCapturer: Send + Sync {
     }
 }
 
-/// Default [`ScreenCapturer`] implementation powered by [`xcap`].
+#[cfg(target_os = "windows")]
+mod win32_fast;
+
+/// Default [`ScreenCapturer`] implementation.
+///
+/// Uses the single-pass Win32 `CreateDIBSection` + `BitBlt` fast path on Windows
+/// (with automatic fallback to [`xcap`]), and [`xcap`] on Linux/macOS.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct XcapCapturer;
 
@@ -133,6 +139,12 @@ impl XcapCapturer {
 
 impl ScreenCapturer for XcapCapturer {
     fn list_monitors(&self) -> Result<Vec<MonitorDescriptor>, CaptureError> {
+        #[cfg(target_os = "windows")]
+        if let Ok(monitors) = win32_fast::list_monitors_fast() {
+            debug!(count = monitors.len(), "Enumerated monitors via Win32 fast path");
+            return Ok(monitors);
+        }
+
         let monitors = xcap::Monitor::all()?;
         let mut descriptors = Vec::with_capacity(monitors.len());
         for monitor in &monitors {
@@ -143,6 +155,11 @@ impl ScreenCapturer for XcapCapturer {
     }
 
     fn capture_monitor(&self, monitor_id: u32) -> Result<ImageRegion, CaptureError> {
+        #[cfg(target_os = "windows")]
+        if let Ok(region) = win32_fast::capture_monitor_fast(monitor_id) {
+            return Ok(region);
+        }
+
         let monitors = xcap::Monitor::all()?;
         for monitor in monitors {
             if monitor.id()? == monitor_id {
@@ -166,6 +183,11 @@ impl ScreenCapturer for XcapCapturer {
     }
 
     fn capture_all_monitors(&self) -> Result<DesktopSnapshot, CaptureError> {
+        #[cfg(target_os = "windows")]
+        if let Ok(snapshot) = win32_fast::capture_all_monitors_fast() {
+            return Ok(snapshot);
+        }
+
         let monitors = xcap::Monitor::all()?;
         if monitors.is_empty() {
             return Err(CaptureError::NoMonitorAvailable);
@@ -218,6 +240,20 @@ impl ScreenCapturer for XcapCapturer {
         monitor_id: u32,
         region: RectU32,
     ) -> Result<ImageRegion, CaptureError> {
+        #[cfg(target_os = "windows")]
+        if let Ok(monitors) = win32_fast::list_monitors_fast()
+            && let Some(target) = monitors.into_iter().find(|m| m.id == monitor_id)
+            && let Ok(img) = win32_fast::capture_rect_rgba(
+                target.bounds.x + region.x as i32,
+                target.bounds.y + region.y as i32,
+                region.width,
+                region.height,
+                target.scale_factor,
+            )
+        {
+            return Ok(img);
+        }
+
         let monitors = xcap::Monitor::all()?;
         for monitor in monitors {
             if monitor.id()? == monitor_id {

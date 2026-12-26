@@ -3,11 +3,13 @@
 //! coordinate/RGB/size HUD, real-time vector annotation editing (`AnnotationStack`),
 //! and `tiny-skia` / `ab_glyph` rasterization on export.
 
+use std::time::Instant;
+
 use core_annotate::{
     AnnotationCommand, AnnotationId, AnnotationItem, AnnotationKind, AnnotationStack, StrokeStyle,
     contrasting_label_color, rasterize_annotations,
 };
-use core_capture::{DesktopSnapshot, MonitorCapture};
+use core_capture::MonitorCapture;
 use core_models::{ColorRgba, ImageRegion, MonitorDescriptor, Point2D, RectI32, RectU32};
 use core_ocr::OcrMode;
 use egui::{
@@ -15,6 +17,9 @@ use egui::{
     Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2, ViewportBuilder,
     ViewportId,
 };
+use tracing::info;
+
+use crate::worker::PreparedOverlaySnapshot;
 
 use crate::overlay_icons::{
     ButtonTone, IconKind, SELECTION_BLUE, apply_light_card_visuals, color_swatch_button,
@@ -147,10 +152,18 @@ struct MonitorOverlay {
 
 impl MonitorOverlay {
     fn from_capture(capture: MonitorCapture) -> Self {
+        Self::from_parts(capture, None)
+    }
+
+    fn from_prepared(capture: MonitorCapture, texture: TextureHandle) -> Self {
+        Self::from_parts(capture, Some(texture))
+    }
+
+    fn from_parts(capture: MonitorCapture, texture: Option<TextureHandle>) -> Self {
         Self {
             monitor: capture.monitor,
             image: capture.image,
-            texture: None,
+            texture,
             selection: None,
             drag_mode: DragMode::None,
             tool: OverlayTool::Region,
@@ -171,7 +184,7 @@ impl MonitorOverlay {
 
     fn ensure_texture(&mut self, ctx: &Context) -> &TextureHandle {
         self.texture.get_or_insert_with(|| {
-            let color_image = ColorImage::from_rgba_unmultiplied(
+            let color_image = ColorImage::from_rgba_premultiplied(
                 [self.image.width as usize, self.image.height as usize],
                 &self.image.rgba,
             );
@@ -361,6 +374,8 @@ impl MonitorOverlay {
 pub struct OverlaySession {
     overlays: Vec<MonitorOverlay>,
     active: bool,
+    triggered_at: Option<Instant>,
+    overlay_frames: u32,
 }
 
 impl OverlaySession {
@@ -368,19 +383,51 @@ impl OverlaySession {
         Self::default()
     }
 
-    /// Starts a new frozen multi-monitor overlay session from a [`DesktopSnapshot`],
-    /// pre-uploading GPU textures BEFORE opening the overlay viewport to prevent Windows flicker.
-    pub fn open_with_snapshot(&mut self, ctx: &Context, snapshot: DesktopSnapshot) {
-        self.overlays = snapshot
-            .captures
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    pub fn overlay_frames(&self) -> u32 {
+        self.overlay_frames
+    }
+
+    pub fn triggered_at(&self) -> Option<Instant> {
+        self.triggered_at
+    }
+
+    /// Starts a new frozen multi-monitor overlay session from a [`PreparedOverlaySnapshot`]
+    /// whose `ColorImage` buffers were already built off the UI thread.
+    pub fn open_with_prepared_snapshot(
+        &mut self,
+        ctx: &Context,
+        prepared: PreparedOverlaySnapshot,
+    ) {
+        let t_upload = Instant::now();
+        self.overlays = prepared
+            .monitors
             .into_iter()
-            .map(|cap| {
-                let mut ov = MonitorOverlay::from_capture(cap);
-                let _ = ov.ensure_texture(ctx);
-                ov
+            .map(|item| {
+                let texture = ctx.load_texture(
+                    format!("overlay_monitor_{}", item.capture.monitor.id),
+                    item.color_image,
+                    TextureOptions::LINEAR,
+                );
+                MonitorOverlay::from_prepared(item.capture, texture)
             })
             .collect();
+        let texture_upload_ms = t_upload.elapsed().as_millis();
         self.active = !self.overlays.is_empty();
+        self.triggered_at = Some(prepared.triggered_at);
+        self.overlay_frames = 0;
+
+        info!(
+            monitors = self.overlays.len(),
+            capture_ms = prepared.capture_ms,
+            color_image_ms = prepared.color_image_ms,
+            texture_upload_ms,
+            trigger_to_ready_ms = prepared.triggered_at.elapsed().as_millis(),
+            "Overlay textures queued for immediate display"
+        );
     }
 
     /// Starts a synthetic demo overlay session when no live monitor snapshot is available.
@@ -410,11 +457,15 @@ impl OverlaySession {
         let _ = ov.ensure_texture(ctx);
         self.overlays = vec![ov];
         self.active = true;
+        self.triggered_at = Some(Instant::now());
+        self.overlay_frames = 0;
     }
 
     pub fn close(&mut self) {
         self.active = false;
         self.overlays.clear();
+        self.triggered_at = None;
+        self.overlay_frames = 0;
     }
 
     /// Renders all per-monitor opaque borderless frozen overlay viewports and returns any outcome.
@@ -724,6 +775,16 @@ impl OverlaySession {
                     }
                 });
             });
+        }
+
+        self.overlay_frames = self.overlay_frames.saturating_add(1);
+        if self.overlay_frames == 1
+            && let Some(triggered_at) = self.triggered_at
+        {
+            info!(
+                trigger_to_overlay_frame1_ms = triggered_at.elapsed().as_millis(),
+                "Overlay viewport first frame rendered"
+            );
         }
 
         if !matches!(outcome, OverlayOutcome::None) {

@@ -8,6 +8,8 @@
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use tracing::info;
 
+use crate::worker::CaptureTrigger;
+
 /// High-level actions triggered by system-wide keyboard shortcuts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HotkeyAction {
@@ -118,33 +120,47 @@ pub trait HotkeyManager: Send {
 }
 
 /// Instantiates the best available native global hotkey manager for the current OS.
-pub fn create_platform_hotkeys(egui_ctx: egui::Context) -> Box<dyn HotkeyManager> {
+///
+/// Registration runs asynchronously on the hotkey event thread so startup is never blocked
+/// by Win32 `RegisterHotKey` or X11 keyboard mapping roundtrips.
+pub fn create_platform_hotkeys(
+    egui_ctx: egui::Context,
+    capture_trigger: CaptureTrigger,
+) -> Box<dyn HotkeyManager> {
     let defaults = default_bindings();
 
     #[cfg(target_os = "windows")]
     {
-        match win32_hotkey::Win32HotkeyManager::start(defaults.clone(), egui_ctx.clone()) {
+        match win32_hotkey::Win32HotkeyManager::start(
+            defaults.clone(),
+            egui_ctx.clone(),
+            capture_trigger.clone(),
+        ) {
             Ok(mgr) => return Box::new(mgr),
             Err(err) => {
-                tracing::warn!(error = %err, "Win32 RegisterHotKey failed; using fallback");
+                tracing::warn!(error = %err, "Win32 RegisterHotKey thread failed to spawn; using fallback");
             }
         }
     }
 
     #[cfg(target_os = "linux")]
     {
-        match linux_x11_hotkey::LinuxX11HotkeyManager::start(defaults.clone(), egui_ctx.clone()) {
+        match linux_x11_hotkey::LinuxX11HotkeyManager::start(
+            defaults.clone(),
+            egui_ctx.clone(),
+            capture_trigger.clone(),
+        ) {
             Ok(mgr) => return Box::new(mgr),
             Err(err) => {
                 tracing::warn!(
                     error = %err,
-                    "Linux X11 XGrabKey unavailable (headless or pure Wayland); using fallback"
+                    "Linux X11 XGrabKey thread failed to spawn; using fallback"
                 );
             }
         }
     }
 
-    let _ = egui_ctx;
+    let _ = (egui_ctx, capture_trigger);
     Box::new(PlaceholderHotkeyManager::new(defaults))
 }
 
@@ -212,6 +228,7 @@ mod win32_hotkey {
     };
 
     use super::{HotkeyAction, HotkeyBinding, HotkeyManager, ShortcutKey, parse_shortcut};
+    use crate::worker::CaptureTrigger;
 
     pub struct Win32HotkeyManager {
         bindings: Vec<HotkeyBinding>,
@@ -226,11 +243,11 @@ mod win32_hotkey {
         pub fn start(
             bindings: Vec<HotkeyBinding>,
             egui_ctx: egui::Context,
+            capture_trigger: CaptureTrigger,
         ) -> Result<Self, String> {
             let (tx, rx) = unbounded();
             let thread_id = Arc::new(AtomicU32::new(0));
             let active = Arc::new(AtomicBool::new(false));
-            let (ready_tx, ready_rx) = unbounded::<Result<(), String>>();
 
             let bg_bindings = bindings.clone();
             let bg_tx = tx.clone();
@@ -283,7 +300,7 @@ mod win32_hotkey {
                     }
 
                     if registered_ids.is_empty() {
-                        let _ = ready_tx.send(Err("No Win32 hotkeys could be registered".to_owned()));
+                        warn!("No Win32 hotkeys could be registered");
                         return;
                     }
 
@@ -292,15 +309,21 @@ mod win32_hotkey {
                         count = registered_ids.len(),
                         "Registered Win32 global hotkeys via RegisterHotKey"
                     );
-                    let _ = ready_tx.send(Ok(()));
+                    egui_ctx.request_repaint();
 
                     let mut msg: MSG = std::mem::zeroed();
                     while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
                         if msg.message == WM_HOTKEY {
                             let id = msg.wParam as i32;
                             if let Some(&action) = id_map.get(&id) {
-                                let _ = bg_tx.send(action);
-                                egui_ctx.request_repaint();
+                                if action == HotkeyAction::CaptureRegion {
+                                    // Trigger capture directly from the Win32 hotkey thread for
+                                    // minimal latency (skips extra UI-thread wakeup roundtrip).
+                                    capture_trigger.trigger_overlay_capture();
+                                } else {
+                                    let _ = bg_tx.send(action);
+                                    egui_ctx.request_repaint();
+                                }
                             }
                         }
                     }
@@ -312,18 +335,14 @@ mod win32_hotkey {
                 })
                 .map_err(|e| e.to_string())?;
 
-            match ready_rx.recv() {
-                Ok(Ok(())) => Ok(Self {
-                    bindings,
-                    tx,
-                    rx,
-                    thread_id,
-                    active,
-                    handle: Some(handle),
-                }),
-                Ok(Err(err)) => Err(err),
-                Err(_) => Err("Win32 hotkey thread exited unexpectedly".to_owned()),
-            }
+            Ok(Self {
+                bindings,
+                tx,
+                rx,
+                thread_id,
+                active,
+                handle: Some(handle),
+            })
         }
     }
 
@@ -385,6 +404,7 @@ mod linux_x11_hotkey {
     use x11rb::protocol::xproto::{ConnectionExt, GrabMode, KeyButMask, ModMask};
 
     use super::{HotkeyAction, HotkeyBinding, HotkeyManager, ShortcutKey, parse_shortcut};
+    use crate::worker::CaptureTrigger;
 
     pub struct LinuxX11HotkeyManager {
         bindings: Vec<HotkeyBinding>,
@@ -397,85 +417,96 @@ mod linux_x11_hotkey {
         pub fn start(
             bindings: Vec<HotkeyBinding>,
             egui_ctx: egui::Context,
+            capture_trigger: CaptureTrigger,
         ) -> Result<Self, String> {
-            let (conn, screen_num) = x11rb::connect(None).map_err(|e| e.to_string())?;
-            let root = conn.setup().roots[screen_num].root;
-            let min_kc = conn.setup().min_keycode;
-            let max_kc = conn.setup().max_keycode;
-
-            let mapping = conn
-                .get_keyboard_mapping(min_kc, max_kc.saturating_sub(min_kc).saturating_add(1))
-                .map_err(|e| e.to_string())?
-                .reply()
-                .map_err(|e| e.to_string())?;
-
-            let syms_per_code = mapping.keysyms_per_keycode as usize;
-            let mut registered: HashMap<(u8, u16), HotkeyAction> = HashMap::new();
-
-            // Grab across all combinations of CapsLock (LOCK) and NumLock (M2).
-            let lock_variants = [
-                ModMask::from(0u16),
-                ModMask::LOCK,
-                ModMask::M2,
-                ModMask::LOCK | ModMask::M2,
-            ];
-
-            for binding in &bindings {
-                let Some(parsed) = parse_shortcut(&binding.shortcut) else {
-                    continue;
-                };
-                let target_sym = shortcut_key_to_x11_keysym(parsed.key);
-                let Some(keycode) = find_keycode(&mapping.keysyms, syms_per_code, min_kc, target_sym)
-                else {
-                    warn!(shortcut = %binding.shortcut, "Could not resolve X11 keycode");
-                    continue;
-                };
-
-                let mut base_mask = ModMask::from(0u16);
-                if parsed.ctrl {
-                    base_mask |= ModMask::CONTROL;
-                }
-                if parsed.shift {
-                    base_mask |= ModMask::SHIFT;
-                }
-                if parsed.alt {
-                    base_mask |= ModMask::M1;
-                }
-                if parsed.super_key {
-                    base_mask |= ModMask::M4;
-                }
-
-                for lock_mask in lock_variants {
-                    let _ = conn.grab_key(
-                        false,
-                        root,
-                        base_mask | lock_mask,
-                        keycode,
-                        GrabMode::ASYNC,
-                        GrabMode::ASYNC,
-                    );
-                }
-                registered.insert((keycode, u16::from(base_mask)), binding.action);
-            }
-
-            conn.flush().map_err(|e| e.to_string())?;
-            if registered.is_empty() {
-                return Err("No X11 hotkeys could be resolved".to_owned());
-            }
-
             let (tx, rx) = unbounded();
-            let active = Arc::new(AtomicBool::new(true));
+            let active = Arc::new(AtomicBool::new(false));
+            let bg_bindings = bindings.clone();
             let bg_tx = tx.clone();
             let bg_active = Arc::clone(&active);
-
-            info!(
-                count = registered.len(),
-                "Registered Linux X11 global hotkeys via x11rb XGrabKey"
-            );
 
             thread::Builder::new()
                 .name("snap-grid-x11-hotkey".to_owned())
                 .spawn(move || {
+                    let Ok((conn, screen_num)) = x11rb::connect(None) else {
+                        debug!("Linux X11 XGrabKey unavailable (headless or pure Wayland)");
+                        return;
+                    };
+                    let root = conn.setup().roots[screen_num].root;
+                    let min_kc = conn.setup().min_keycode;
+                    let max_kc = conn.setup().max_keycode;
+
+                    let Ok(cookie) = conn.get_keyboard_mapping(
+                        min_kc,
+                        max_kc.saturating_sub(min_kc).saturating_add(1),
+                    ) else {
+                        return;
+                    };
+                    let Ok(mapping) = cookie.reply() else {
+                        return;
+                    };
+
+                    let syms_per_code = mapping.keysyms_per_keycode as usize;
+                    let mut registered: HashMap<(u8, u16), HotkeyAction> = HashMap::new();
+
+                    // Grab across all combinations of CapsLock (LOCK) and NumLock (M2).
+                    let lock_variants = [
+                        ModMask::from(0u16),
+                        ModMask::LOCK,
+                        ModMask::M2,
+                        ModMask::LOCK | ModMask::M2,
+                    ];
+
+                    for binding in &bg_bindings {
+                        let Some(parsed) = parse_shortcut(&binding.shortcut) else {
+                            continue;
+                        };
+                        let target_sym = shortcut_key_to_x11_keysym(parsed.key);
+                        let Some(keycode) =
+                            find_keycode(&mapping.keysyms, syms_per_code, min_kc, target_sym)
+                        else {
+                            warn!(shortcut = %binding.shortcut, "Could not resolve X11 keycode");
+                            continue;
+                        };
+
+                        let mut base_mask = ModMask::from(0u16);
+                        if parsed.ctrl {
+                            base_mask |= ModMask::CONTROL;
+                        }
+                        if parsed.shift {
+                            base_mask |= ModMask::SHIFT;
+                        }
+                        if parsed.alt {
+                            base_mask |= ModMask::M1;
+                        }
+                        if parsed.super_key {
+                            base_mask |= ModMask::M4;
+                        }
+
+                        for lock_mask in lock_variants {
+                            let _ = conn.grab_key(
+                                false,
+                                root,
+                                base_mask | lock_mask,
+                                keycode,
+                                GrabMode::ASYNC,
+                                GrabMode::ASYNC,
+                            );
+                        }
+                        registered.insert((keycode, u16::from(base_mask)), binding.action);
+                    }
+
+                    if conn.flush().is_err() || registered.is_empty() {
+                        return;
+                    }
+
+                    bg_active.store(true, Ordering::SeqCst);
+                    info!(
+                        count = registered.len(),
+                        "Registered Linux X11 global hotkeys via x11rb XGrabKey"
+                    );
+                    egui_ctx.request_repaint();
+
                     let clean_mask = u16::from(
                         KeyButMask::CONTROL
                             | KeyButMask::SHIFT
@@ -486,8 +517,12 @@ mod linux_x11_hotkey {
                         if let Event::KeyPress(kp) = event {
                             let mods = u16::from(kp.state) & clean_mask;
                             if let Some(&action) = registered.get(&(kp.detail, mods)) {
-                                let _ = bg_tx.send(action);
-                                egui_ctx.request_repaint();
+                                if action == HotkeyAction::CaptureRegion {
+                                    capture_trigger.trigger_overlay_capture();
+                                } else {
+                                    let _ = bg_tx.send(action);
+                                    egui_ctx.request_repaint();
+                                }
                             }
                         }
                     }

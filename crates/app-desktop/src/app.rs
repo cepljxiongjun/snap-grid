@@ -64,22 +64,59 @@ pub struct SnapGridApp {
     annotations: AnnotationStack,
     overlay_session: OverlaySession,
     pin_manager: PinManager,
+    pending_cjk_font: fonts::PendingCjkFont,
     cjk_font_loaded: bool,
     status_line: String,
+    process_start: std::time::Instant,
+    frames_rendered: u32,
+    bench_startup: bool,
+    bench_capture: bool,
+    bench_capture_dispatched: bool,
 }
 
 impl SnapGridApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        process_start: std::time::Instant,
+        mut pending_cjk_font: fonts::PendingCjkFont,
+    ) -> Self {
+        let wgpu_ready_ms = process_start.elapsed().as_millis();
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
-        let cjk_font_loaded = fonts::install_cjk_system_fonts(&cc.egui_ctx).is_some();
+
+        // CJK font bytes were prefetched in parallel with winit/wgpu init; install immediately
+        // if ready (with a brief 25 ms grace window so Frame 1 renders Chinese without flicker).
+        let t_font = std::time::Instant::now();
+        let cjk_font_loaded = pending_cjk_font.poll_install(&cc.egui_ctx, 25);
+        let font_ms = t_font.elapsed().as_millis();
+
+        let t_cfg = std::time::Instant::now();
         let saved = AppConfig::load();
+        let cfg_ms = t_cfg.elapsed().as_millis();
 
+        let t_worker = std::time::Instant::now();
         let worker = BackgroundWorker::spawn(cc.egui_ctx.clone());
-        let tray = create_platform_tray(cc.egui_ctx.clone());
-        let hotkeys = create_platform_hotkeys(cc.egui_ctx.clone());
+        let capture_trigger = worker.capture_trigger();
+        let worker_ms = t_worker.elapsed().as_millis();
 
-        // 启动时自动枚举显示器列表。
-        worker.send(WorkerCommand::ListMonitors);
+        let t_tray = std::time::Instant::now();
+        let tray = create_platform_tray(cc.egui_ctx.clone(), capture_trigger.clone());
+        let tray_ms = t_tray.elapsed().as_millis();
+
+        let t_hk = std::time::Instant::now();
+        let hotkeys = create_platform_hotkeys(cc.egui_ctx.clone(), capture_trigger);
+        let hotkey_ms = t_hk.elapsed().as_millis();
+
+        info!(
+            wgpu_ready_ms,
+            font_ms,
+            cjk_font_loaded,
+            cfg_ms,
+            worker_ms,
+            tray_ms,
+            hotkey_ms,
+            total_init_ms = process_start.elapsed().as_millis(),
+            "Startup breakdown before frame 1"
+        );
 
         let status_line = format!(
             "就绪 | OCR: {} | 托盘: {} | 热键: {}",
@@ -91,6 +128,9 @@ impl SnapGridApp {
             tray.backend_name(),
             hotkeys.backend_name()
         );
+
+        let bench_startup = std::env::var_os("SNAPGRID_BENCH_STARTUP").is_some();
+        let bench_capture = std::env::var_os("SNAPGRID_BENCH_CAPTURE").is_some();
 
         Self {
             worker,
@@ -110,8 +150,14 @@ impl SnapGridApp {
             annotations: AnnotationStack::new(),
             overlay_session: OverlaySession::new(),
             pin_manager: PinManager::new(),
+            pending_cjk_font,
             cjk_font_loaded,
             status_line,
+            process_start,
+            frames_rendered: 0,
+            bench_startup,
+            bench_capture,
+            bench_capture_dispatched: false,
         }
     }
 
@@ -132,7 +178,7 @@ impl SnapGridApp {
     }
 
     fn set_last_capture(&mut self, ctx: &egui::Context, region: ImageRegion) {
-        let color_image = ColorImage::from_rgba_unmultiplied(
+        let color_image = ColorImage::from_rgba_premultiplied(
             [region.width as usize, region.height as usize],
             &region.rgba,
         );
@@ -180,11 +226,13 @@ impl SnapGridApp {
                     );
                     self.set_last_capture(ctx, region);
                 }
-                WorkerEvent::OverlaySnapshotReady(snapshot) => {
-                    let count = snapshot.captures.len();
-                    self.overlay_session.open_with_snapshot(ctx, snapshot);
+                WorkerEvent::OverlaySnapshotReady(prepared) => {
+                    let count = prepared.monitors.len();
+                    let capture_ms = prepared.capture_ms;
+                    self.overlay_session
+                        .open_with_prepared_snapshot(ctx, prepared);
                     self.status_line = format!(
-                        "已冻结 {count} 台显示器 — 拖拽鼠标框选，支持标注、贴图与识别，Esc 取消"
+                        "已冻结 {count} 台显示器（抓帧 {capture_ms}ms）— 拖拽鼠标框选，支持标注、贴图与识别，Esc 取消"
                     );
                 }
                 WorkerEvent::ClipboardCopied(msg) => {
@@ -383,9 +431,55 @@ impl eframe::App for SnapGridApp {
         [0.06, 0.09, 0.16, 1.0]
     }
 
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // When the main window is minimized or hidden, eframe 0.38 skips `ui()` and calls
+        // `logic()` only. Drain background/hotkey/tray events here so Ctrl+Shift+A or tray
+        // capture immediately opens the frozen overlay viewport.
+        self.drain_events(ctx);
+        if self.overlay_session.is_active() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.request_repaint();
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if self.pending_cjk_font.is_pending() {
+            self.cjk_font_loaded = self.pending_cjk_font.poll_install(&ctx, 0);
+            if self.pending_cjk_font.is_pending() {
+                ctx.request_repaint();
+            }
+        }
         self.drain_events(&ctx);
+
+        // When the fullscreen frozen overlay is active, skip laying out and repainting the
+        // heavy main window panels on every pointer movement so selection & annotation stay
+        // silky-smooth at full monitor refresh rate.
+        if self.overlay_session.is_active() {
+            let overlay_outcome = self.overlay_session.show(&ctx);
+            let closed = !matches!(overlay_outcome, OverlayOutcome::None);
+            self.handle_overlay_outcome(&ctx, overlay_outcome);
+            if closed {
+                ctx.request_repaint();
+            }
+
+            if self.bench_capture {
+                if self.overlay_session.overlay_frames() >= 2 {
+                    if let Some(triggered_at) = self.overlay_session.triggered_at() {
+                        info!(
+                            trigger_to_overlay_frame2_ms = triggered_at.elapsed().as_millis(),
+                            "Capture benchmark complete; exiting"
+                        );
+                    }
+                    self.overlay_session.close();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                } else {
+                    ctx.request_repaint();
+                }
+            }
+            return;
+        }
 
         // 全局 Ctrl+V：当前未聚焦文字输入框时，直接从系统剪贴板粘贴图片用于预览 / 贴图 / OCR。
         // 当聚焦输入框（如 API Key、URL、表格单元格）时，由 eframe `clipboard` 特性原生处理文字粘贴。
@@ -410,6 +504,7 @@ impl eframe::App for SnapGridApp {
                 }
                 if ui.button("演示遮罩").clicked() {
                     self.overlay_session.open_synthetic_demo(&ctx);
+                    ctx.request_repaint();
                     self.status_line = "已打开离线演示画布（可测试框选、放大镜与矢量标注）".to_owned();
                 }
                 if ui.button("刷新显示器").clicked() {
@@ -827,10 +922,30 @@ impl eframe::App for SnapGridApp {
             });
         });
 
-        let overlay_outcome = self.overlay_session.show(&ctx);
-        self.handle_overlay_outcome(&ctx, overlay_outcome);
-
         let pin_actions = self.pin_manager.show_all(&ctx);
         self.handle_pin_actions(pin_actions);
+
+        self.frames_rendered = self.frames_rendered.saturating_add(1);
+        if self.frames_rendered == 1 {
+            info!(
+                first_frame_ms = self.process_start.elapsed().as_millis(),
+                "First UI frame rendered"
+            );
+            // Defer initial monitor enumeration until after Frame 1 paints.
+            self.worker.send(WorkerCommand::ListMonitors);
+            if self.bench_capture && !self.bench_capture_dispatched {
+                self.bench_capture_dispatched = true;
+                self.worker.send(WorkerCommand::CaptureAllForOverlay);
+            }
+            if self.bench_startup {
+                ctx.request_repaint();
+            }
+        } else if self.bench_startup && self.frames_rendered >= 2 {
+            info!(
+                second_frame_ms = self.process_start.elapsed().as_millis(),
+                "Benchmark complete; exiting"
+            );
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
     }
 }

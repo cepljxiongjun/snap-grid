@@ -9,6 +9,8 @@
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use tracing::info;
 
+use crate::worker::CaptureTrigger;
+
 /// Actions emitted when the user interacts with the system tray icon or menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
@@ -28,31 +30,37 @@ pub trait TrayHost: Send {
 }
 
 /// Instantiates the best available native zero-LGPL system tray host for the current OS.
-pub fn create_platform_tray(egui_ctx: egui::Context) -> Box<dyn TrayHost> {
+///
+/// Registration runs asynchronously on the tray background thread so app startup is never
+/// blocked by `Shell_NotifyIconW` / `explorer.exe` IPC or D-Bus roundtrips.
+pub fn create_platform_tray(
+    egui_ctx: egui::Context,
+    capture_trigger: CaptureTrigger,
+) -> Box<dyn TrayHost> {
     #[cfg(target_os = "windows")]
     {
-        match win32_tray::Win32TrayHost::start(egui_ctx.clone()) {
+        match win32_tray::Win32TrayHost::start(egui_ctx.clone(), capture_trigger.clone()) {
             Ok(host) => return Box::new(host),
             Err(err) => {
-                tracing::warn!(error = %err, "Win32 system tray failed to initialize; using fallback");
+                tracing::warn!(error = %err, "Win32 system tray thread failed to spawn; using fallback");
             }
         }
     }
 
     #[cfg(target_os = "linux")]
     {
-        match linux_sni_tray::LinuxSniTrayHost::start(egui_ctx.clone()) {
+        match linux_sni_tray::LinuxSniTrayHost::start(egui_ctx.clone(), capture_trigger.clone()) {
             Ok(host) => return Box::new(host),
             Err(err) => {
                 tracing::warn!(
                     error = %err,
-                    "Linux D-Bus StatusNotifierItem unavailable; using fallback tray host"
+                    "Linux D-Bus StatusNotifierItem thread failed to spawn; using fallback tray host"
                 );
             }
         }
     }
 
-    let _ = egui_ctx;
+    let _ = (egui_ctx, capture_trigger);
     Box::new(PlaceholderTrayHost::initialize())
 }
 
@@ -121,6 +129,7 @@ mod win32_tray {
     };
 
     use super::{TrayAction, TrayHost};
+    use crate::worker::CaptureTrigger;
 
     const WM_TRAY_ICON: u32 = WM_USER + 101;
     const TRAY_UID: u32 = 1;
@@ -131,6 +140,7 @@ mod win32_tray {
     struct CallbackState {
         tx: Sender<TrayAction>,
         egui_ctx: egui::Context,
+        capture_trigger: CaptureTrigger,
     }
 
     static CALLBACK_STATE: OnceLock<CallbackState> = OnceLock::new();
@@ -144,19 +154,23 @@ mod win32_tray {
     }
 
     impl Win32TrayHost {
-        pub fn start(egui_ctx: egui::Context) -> Result<Self, String> {
+        pub fn start(
+            egui_ctx: egui::Context,
+            capture_trigger: CaptureTrigger,
+        ) -> Result<Self, String> {
             let (tx, rx) = unbounded();
             let _ = CALLBACK_STATE.set(CallbackState {
                 tx: tx.clone(),
                 egui_ctx: egui_ctx.clone(),
+                capture_trigger,
             });
 
             let hwnd_cell = Arc::new(AtomicIsize::new(0));
             let active = Arc::new(AtomicBool::new(false));
-            let (ready_tx, ready_rx) = unbounded::<Result<(), String>>();
 
             let hwnd_bg = Arc::clone(&hwnd_cell);
             let active_bg = Arc::clone(&active);
+            let repaint_ctx = egui_ctx;
 
             let handle = thread::Builder::new()
                 .name("snap-grid-win32-tray".to_owned())
@@ -186,7 +200,7 @@ mod win32_tray {
                         null(),
                     );
                     if hwnd.is_null() {
-                        let _ = ready_tx.send(Err("CreateWindowExW failed".to_owned()));
+                        tracing::warn!("Win32 tray CreateWindowExW failed");
                         return;
                     }
 
@@ -211,13 +225,13 @@ mod win32_tray {
                         if !hicon.is_null() {
                             DestroyIcon(hicon);
                         }
-                        let _ = ready_tx.send(Err("Shell_NotifyIconW(NIM_ADD) failed".to_owned()));
+                        tracing::warn!("Win32 Shell_NotifyIconW(NIM_ADD) failed");
                         return;
                     }
 
                     active_bg.store(true, Ordering::SeqCst);
                     info!("Win32 native system tray icon registered");
-                    let _ = ready_tx.send(Ok(()));
+                    repaint_ctx.request_repaint();
 
                     let mut msg: MSG = std::mem::zeroed();
                     while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
@@ -233,17 +247,13 @@ mod win32_tray {
                 })
                 .map_err(|e| e.to_string())?;
 
-            match ready_rx.recv() {
-                Ok(Ok(())) => Ok(Self {
-                    tx,
-                    rx,
-                    hwnd: hwnd_cell,
-                    active,
-                    handle: Some(handle),
-                }),
-                Ok(Err(err)) => Err(err),
-                Err(_) => Err("Win32 tray thread exited unexpectedly".to_owned()),
-            }
+            Ok(Self {
+                tx,
+                rx,
+                hwnd: hwnd_cell,
+                active,
+                handle: Some(handle),
+            })
         }
     }
 
@@ -316,6 +326,10 @@ mod win32_tray {
 
     fn emit_action(action: TrayAction) {
         if let Some(state) = CALLBACK_STATE.get() {
+            if action == TrayAction::StartRegionCapture {
+                state.capture_trigger.trigger_overlay_capture();
+                return;
+            }
             let _ = state.tx.send(action);
             state.egui_ctx.request_repaint();
         }
@@ -406,10 +420,12 @@ mod linux_sni_tray {
     use zbus::interface;
 
     use super::{TrayAction, TrayHost};
+    use crate::worker::CaptureTrigger;
 
     struct SnapGridStatusNotifier {
         tx: Sender<TrayAction>,
         egui_ctx: egui::Context,
+        capture_trigger: CaptureTrigger,
     }
 
     #[interface(name = "org.kde.StatusNotifierItem")]
@@ -445,8 +461,7 @@ mod linux_sni_tray {
         }
 
         fn activate(&self, _x: i32, _y: i32) {
-            let _ = self.tx.send(TrayAction::StartRegionCapture);
-            self.egui_ctx.request_repaint();
+            self.capture_trigger.trigger_overlay_capture();
         }
 
         fn secondary_activate(&self, _x: i32, _y: i32) {
@@ -462,10 +477,12 @@ mod linux_sni_tray {
     }
 
     impl LinuxSniTrayHost {
-        pub fn start(egui_ctx: egui::Context) -> Result<Self, String> {
+        pub fn start(
+            egui_ctx: egui::Context,
+            capture_trigger: CaptureTrigger,
+        ) -> Result<Self, String> {
             let (tx, rx) = unbounded();
             let active = Arc::new(AtomicBool::new(false));
-            let (ready_tx, ready_rx) = unbounded::<Result<(), String>>();
 
             let tx_bg = tx.clone();
             let active_bg = Arc::clone(&active);
@@ -473,13 +490,14 @@ mod linux_sni_tray {
             thread::Builder::new()
                 .name("snap-grid-sni-tray".to_owned())
                 .spawn(move || {
-                    let ready_ok = ready_tx.clone();
+                    let repaint_ctx = egui_ctx.clone();
                     let result = pollster::block_on(async move {
                         let service_name =
                             format!("org.kde.StatusNotifierItem-{}-1", std::process::id());
                         let item = SnapGridStatusNotifier {
                             tx: tx_bg,
                             egui_ctx,
+                            capture_trigger,
                         };
                         let conn = zbus::conn::Builder::session()
                             .name(service_name.as_str())
@@ -505,7 +523,7 @@ mod linux_sni_tray {
 
                         active_bg.store(true, Ordering::SeqCst);
                         info!(%service_name, "Registered pure-Rust Linux D-Bus StatusNotifierItem");
-                        let _ = ready_ok.send(Ok(()));
+                        repaint_ctx.request_repaint();
 
                         // Keep the D-Bus connection alive for the lifetime of the process.
                         std::future::pending::<()>().await;
@@ -513,17 +531,12 @@ mod linux_sni_tray {
                     });
 
                     if let Err(err) = result {
-                        debug!(error = %err, "Linux D-Bus StatusNotifierItem stopped");
-                        let _ = ready_tx.send(Err(err));
+                        debug!(error = %err, "Linux D-Bus StatusNotifierItem unavailable");
                     }
                 })
                 .map_err(|e| e.to_string())?;
 
-            match ready_rx.recv() {
-                Ok(Ok(())) => Ok(Self { tx, rx, active }),
-                Ok(Err(err)) => Err(err),
-                Err(_) => Err("Linux SNI thread exited unexpectedly".to_owned()),
-            }
+            Ok(Self { tx, rx, active })
         }
     }
 
